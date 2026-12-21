@@ -92,7 +92,7 @@ export function createItadSource(config: Config['itad'], http?: PacedFetch): Dea
     peakLabel: 'All-time peak players',
     credits: [{ name: 'IsThereAnyDeal', url: 'https://isthereanydeal.com' }],
 
-    async fetchDeals(hours) {
+    async fetchDeals(hours, onPage) {
       const filter: Record<string, unknown> = { added: hours };
       if (config.drm.length) filter.drm = config.drm;
       if (config.types.length) filter.type = config.types;
@@ -110,6 +110,7 @@ export function createItadSource(config: Config['itad'], http?: PacedFetch): Dea
         const page = (await api.json<DealsPage>(`${BASE_URL}/deals/v2?${params}`))?.body;
         if (!page) break;
         deals.push(...page.list.map(toDeal));
+        onPage?.(offset / PAGE_SIZE + 1, null);
         if (!page.hasMore || page.list.length === 0) break;
         offset = page.nextOffset;
       }

@@ -6,6 +6,13 @@ players and historical low, and serves two pages:
 - **New deals** (`/`): newest first, with toggles for *Good ranked only* (the `ranking` thresholds) and *Show hidden*
 - **Waitlist** (`/waitlist`): the games you flagged
 
+Clicking a title opens its details: a larger cover, the price now, the all-time low, the lowest prices recorded over
+the last 30 days, 90 days and year, and every store's current price with a link to each, fetched live from the source.
+The recent lows come from the deals this service has stored, so they only reach as far back as its first sync.
+
+The gear menu in the header shows the sync progress, step by step, and the service's latest 100 log lines. Both are
+kept in memory, so they start over when the service restarts; `journalctl -u game-deals` has the full log.
+
 The first sync loads the last `sync.initialLookbackDays` of deals; later ones load only what changed since.
 
 ## Sources

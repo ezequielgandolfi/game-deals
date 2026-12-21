@@ -1,7 +1,7 @@
 import type { Config } from '../config.ts';
 import { pacedFetch, type PacedFetch } from './http.ts';
 import { createPlayerSource, type PlayerSource } from './players.ts';
-import type { Deal, DealSource, GameStats, StatsRequest } from './types.ts';
+import type { Deal, DealSource, GameStats, StatsRequest, StorePrice } from './types.ts';
 
 const BASE_URL = 'https://www.cheapshark.com/api/1.0';
 const PAGE_SIZE = 60;
@@ -28,6 +28,7 @@ export interface CheapSharkDeal {
 
 interface CheapSharkGame {
   cheapestPriceEver: { price: string; date: number } | null;
+  deals?: { storeID: string; dealID: string; price: string; retailPrice: string; savings: string }[];
 }
 
 interface CheapSharkStore {
@@ -71,11 +72,13 @@ export function toDeal(d: CheapSharkDeal, stores: Map<string, string>): Deal {
 
 export function createCheapSharkSource(
   config: Config['cheapshark'],
-  deps?: { cheapshark: PacedFetch; players: PlayerSource | null },
+  deps?: { cheapshark: PacedFetch; players: PlayerSource | null; live?: PacedFetch },
 ): DealSource {
   const headers = { 'User-Agent': config.userAgent };
   const api = deps?.cheapshark ?? pacedFetch('cheapshark', config.requestsPerMinute, headers);
   const players = deps ? deps.players : createPlayerSource(config.players, config.userAgent);
+  // Lookups for the pages get their own pace, so they don't queue behind a running sync.
+  const live = deps?.live ?? pacedFetch('cheapshark', 60, headers);
   let stores: Map<string, string> | null = null;
 
   async function storeNames() {
@@ -91,7 +94,7 @@ export function createCheapSharkSource(
     peakLabel: players?.label ?? 'Peak players',
     credits: [{ name: 'CheapShark', url: 'https://www.cheapshark.com' }, ...(players ? [players.credit] : [])],
 
-    async fetchDeals(hours) {
+    async fetchDeals(hours, onPage) {
       const names = await storeNames();
       const deals: Deal[] = [];
       for (let page = 0; ; page++) {
@@ -108,6 +111,7 @@ export function createCheapSharkSource(
         const list = res?.body ?? [];
         deals.push(...list.map((d) => toDeal(d, names)));
         const pages = Number(res?.headers.get('x-total-page-count') ?? 0);
+        onPage?.(page + 1, pages || null);
         if (list.length < PAGE_SIZE || page + 1 >= pages) break;
       }
       return deals;
@@ -132,6 +136,25 @@ export function createCheapSharkSource(
           yield stats;
         }
       }
+    },
+
+    async storePrices(gameId) {
+      if (!gameId.startsWith(PREFIX)) return null;
+      const game = (await live.json<CheapSharkGame>(`${BASE_URL}/games?id=${gameId.slice(PREFIX.length)}`))?.body;
+      if (!game?.deals) return null;
+      const names = await storeNames();
+      return game.deals
+        .map(
+          (d): StorePrice => ({
+            shopName: names.get(d.storeID) ?? `Store ${d.storeID}`,
+            price: Number(d.price),
+            regular: Number(d.retailPrice),
+            currency: 'USD',
+            cut: Math.round(Number(d.savings)),
+            url: `https://www.cheapshark.com/redirect?dealID=${d.dealID}`,
+          }),
+        )
+        .sort((a, b) => a.price - b.price);
     },
   };
 }

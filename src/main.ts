@@ -5,9 +5,11 @@ import { Store } from './db.ts';
 import { createApp } from './server.ts';
 import { createCheapSharkSource } from './sources/cheapshark.ts';
 import { createItadSource } from './sources/itad.ts';
+import { captureLogs } from './status.ts';
 import { createSteamLookup } from './steam.ts';
 import { startScheduler, syncOnce, type RescanRequest } from './sync.ts';
 
+captureLogs();
 const config = loadConfig();
 if (config.source === 'itad' && !config.itad.apiKey) {
   console.error('The itad source needs an API key: set itad.apiKey in the config or the ITAD_API_KEY variable');

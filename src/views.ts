@@ -1,7 +1,8 @@
 import type { Ranking } from './config.ts';
-import type { DealRow, SyncRun } from './db.ts';
+import type { DealRow, RecordedLow, SyncRun } from './db.ts';
 import type { Converter } from './rates.ts';
-import type { Credit } from './sources/types.ts';
+import type { Credit, StorePrice } from './sources/types.ts';
+import { STEPS, type SyncProgress } from './status.ts';
 
 export interface PageModel {
   page: 'deals' | 'waitlist';
@@ -57,8 +58,8 @@ function scoreClass(value: number | null, min: number) {
   return value >= min ? 'good' : 'bad';
 }
 
-function price(m: PageModel, amount: number, currency: string, className: string) {
-  const shown = m.convert(amount, currency);
+function price(convert: Converter, amount: number, currency: string, className: string) {
+  const shown = convert(amount, currency);
   const text = `${shown.converted ? '≈ ' : ''}${money(shown.amount, shown.currency)}`;
   const title = shown.converted ? ` title="${esc(money(amount, currency))} converted to ${esc(shown.currency)}"` : '';
   return `<span class="${className}"${title}>${text}</span>`;
@@ -80,12 +81,24 @@ function kindTag(r: DealRow) {
   return `<span class="tag tag-kind">${esc(label)} of ${base}</span>`;
 }
 
-function row(r: DealRow, m: PageModel): string {
+function dealFlag(r: DealRow) {
   const atLow = r.history_low != null && r.history_low_currency === r.currency && r.price <= r.history_low;
-  const flag = r.flag ? FLAGS[r.flag as keyof typeof FLAGS] : atLow ? FLAGS.H : null;
+  return r.flag ? FLAGS[r.flag as keyof typeof FLAGS] : atLow ? FLAGS.H : null;
+}
+
+function meta(r: DealRow) {
   const year = r.release_date?.slice(0, 4);
+  const flag = dealFlag(r);
+  return `
+        ${year ? `<span>${esc(year)}</span>` : ''}
+        ${kindTag(r)}
+        ${r.early_access ? '<span class="tag">Early access</span>' : ''}
+        ${flag ? `<span class="tag ${flag[1]}">${flag[0]}</span>` : ''}`;
+}
+
+function stats(r: DealRow, m: { ranking: Ranking; peakLabel: string }) {
   const pending = r.stats_updated_at == null;
-  const stats = `
+  return `
       <span class="stat ${scoreClass(r.steam_score, m.ranking.minSteamScore)}" title="Steam score">
         Steam ${r.steam_score ?? '–'}%</span>
       <span class="stat ${scoreClass(r.steam_reviews, m.ranking.minSteamReviews)}" title="Steam reviews">
@@ -97,9 +110,12 @@ function row(r: DealRow, m: PageModel): string {
         ${pending ? 'loading' : r.peak_players != null ? count(r.peak_players) : '–'} peak${
           r.peak_players != null && r.peak_at ? ` · ${esc(monthYear(r.peak_at))}` : ''
         }</span>`;
+}
+
+function row(r: DealRow, m: PageModel): string {
   const low =
     r.history_low != null && r.history_low_currency
-      ? `<span class="low">lowest ${price(m, r.history_low, r.history_low_currency, 'low-price')}${
+      ? `<span class="low">lowest ${price(m.convert, r.history_low, r.history_low_currency, 'low-price')}${
           r.history_low_at ? ` · ${esc(monthYear(r.history_low_at))}` : ''
         }</span>`
       : '';
@@ -108,21 +124,16 @@ function row(r: DealRow, m: PageModel): string {
   <li class="deal${r.hidden_at ? ' is-hidden' : ''}" data-id="${esc(r.id)}">
     <img class="cover" src="${esc(r.image ?? '')}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">
     <div class="info">
-      <a class="title" href="${esc(gameUrl(r))}" target="_blank" rel="noopener">${esc(r.title)}</a>
-      <div class="meta">
-        ${year ? `<span>${esc(year)}</span>` : ''}
-        ${kindTag(r)}
-        ${r.early_access ? '<span class="tag">Early access</span>' : ''}
-        ${flag ? `<span class="tag ${flag[1]}">${flag[0]}</span>` : ''}
-      </div>
-      <div class="stats">${stats}</div>
+      <a class="title" href="${esc(gameUrl(r))}" target="_blank" rel="noopener" data-details>${esc(r.title)}</a>
+      <div class="meta">${meta(r)}</div>
+      <div class="stats">${stats(r, m)}</div>
     </div>
     <div class="price">
       <a href="${esc(r.url)}" target="_blank" rel="noopener" title="Open the deal at ${esc(r.shop_name)}">
         <span class="cut">-${r.cut}%</span>
-        ${price(m, r.price, r.currency, 'now')}
+        ${price(m.convert, r.price, r.currency, 'now')}
       </a>
-      ${price(m, r.regular, r.currency, 'was')}
+      ${price(m.convert, r.regular, r.currency, 'was')}
       <span class="shop">${esc(r.shop_name)}${r.voucher ? ` · code <code>${esc(r.voucher)}</code>` : ''}</span>
       ${low}
       <span class="when">found ${ago(r.found_at)}${r.expiry ? ` · ${until(r.expiry)}` : ''}</span>
@@ -136,6 +147,137 @@ function row(r: DealRow, m: PageModel): string {
       </form>
     </div>
   </li>`;
+}
+
+export interface DetailsModel {
+  row: DealRow;
+  lows: Record<30 | 90 | 365, RecordedLow | null>;
+  trackedSince: string;
+  stores: StorePrice[] | null;
+  convert: Converter;
+  ranking: Ranking;
+  peakLabel: string;
+}
+
+const day = (isoDate: string) =>
+  new Date(isoDate).toLocaleDateString('en-CA', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' });
+
+const external = (url: string, text: string, className = '') =>
+  `<a href="${esc(url)}" target="_blank" rel="noopener"${className ? ` class="${className}"` : ''}>${text}</a>`;
+
+export function renderDetails(m: DetailsModel): string {
+  const r = m.row;
+  const cover = r.appid ? `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${r.appid}/header.jpg` : r.image;
+  const history: [string, string, string][] = [
+    ['Now', price(m.convert, r.price, r.currency, 'now'), `${esc(r.shop_name)} · -${r.cut}%`],
+  ];
+  if (r.history_low != null && r.history_low_currency) {
+    history.push([
+      'All-time low',
+      price(m.convert, r.history_low, r.history_low_currency, 'low-price'),
+      r.history_low_at ? esc(day(r.history_low_at)) : '',
+    ]);
+  }
+  // A longer window only says something new once the recorded history goes past the shorter one.
+  const trackedDays = (Date.now() - new Date(m.trackedSince).getTime()) / 86_400_000;
+  for (const [days, label, after] of [
+    [30, '30 days', 0],
+    [90, '90 days', 30],
+    [365, '1 year', 90],
+  ] as const) {
+    const low = trackedDays > after ? m.lows[days] : null;
+    if (low) history.push([`Low, ${label}`, price(m.convert, low.price, low.currency, ''), `${esc(low.shop_name)} · ${esc(day(low.found_at))}`]);
+  }
+  const stores = m.stores?.length
+    ? m.stores
+    : [{ shopName: r.shop_name, price: r.price, regular: r.regular, currency: r.currency, cut: r.cut, url: r.url }];
+  const cheapest = stores[0]!;
+
+  return `
+  <img class="details-cover" src="${esc(cover ?? '')}" alt="" onerror="this.onerror=null;this.src=${esc(JSON.stringify(r.image ?? ''))}">
+  <div class="details-body">
+    <h2>${esc(r.title)}</h2>
+    <div class="meta">${meta(r)}</div>
+    <div class="stats">${stats(r, m)}</div>
+    <div class="details-links">
+      ${r.appid ? external(`https://store.steampowered.com/app/${r.appid}/`, 'Steam page', 'button') : ''}
+      ${external(cheapest.url, `Cheapest at ${esc(cheapest.shopName)}`, 'button primary')}
+    </div>
+    <h3>Price history</h3>
+    <table class="details-table">
+      ${history.map(([label, amount, note]) => `<tr><th>${label}</th><td>${amount}</td><td class="muted">${note}</td></tr>`).join('')}
+    </table>
+    <p class="note">The recent lows are the lowest prices this service recorded, since ${esc(day(m.trackedSince))}.</p>
+    <h3>Stores</h3>
+    <table class="details-table">
+      ${stores
+        .map(
+          (p) => `<tr>
+            <th>${esc(p.shopName)}</th>
+            <td>${price(m.convert, p.price, p.currency, 'now')}</td>
+            <td class="muted">${p.cut > 0 ? `-${p.cut}% · ` : ''}${price(m.convert, p.regular, p.currency, 'was')}</td>
+            <td>${external(p.url, 'Open')}</td>
+          </tr>`,
+        )
+        .join('')}
+    </table>
+    ${m.stores ? '' : '<p class="note">Live store prices are unavailable right now; this is the latest deal recorded.</p>'}
+  </div>`;
+}
+
+const STEP_LABELS: Record<(typeof STEPS)[number], [string, string]> = {
+  deals: ['Fetching deals', 'pages'],
+  steam: ['Checking games on Steam', 'games'],
+  stats: ['Loading stats', 'games'],
+};
+
+export function renderSyncProgress(p: SyncProgress, lastSync: SyncRun | null): string {
+  const steps = STEPS.map((key) => {
+    const step = p.steps[key];
+    const [label, unit] = STEP_LABELS[key];
+    const share = step.state === 'done' ? 1 : step.total ? Math.min(step.done / step.total, 1) : 0;
+    const status =
+      step.state === 'pending'
+        ? 'Waiting'
+        : step.state === 'done'
+          ? `Done${step.total != null ? ` · ${step.total} ${unit}` : ''}`
+          : step.total != null
+            ? `${step.done} of ${step.total} ${unit}`
+            : `${step.done} ${unit}`;
+    return `<li class="step step-${step.state}">
+      <div class="step-head"><span>${label}</span><span class="muted">${status}</span></div>
+      <div class="bar"><span style="width:${(share * 100).toFixed(1)}%"></span></div>
+    </li>`;
+  }).join('');
+  const heading = p.running
+    ? `${p.rescanDays ? `Rescanning the last ${p.rescanDays} days` : 'Syncing'} · started ${ago(p.startedAt!)}`
+    : 'Not syncing right now';
+  return `
+  <div class="details-body">
+    <h2>Sync progress</h2>
+    <p class="muted">${heading}</p>
+    ${p.startedAt ? `<ul class="steps">${steps}</ul>` : '<p class="note">No sync has run since the service started.</p>'}
+    ${p.running ? '' : `<p class="muted">${syncLine(lastSync)}${p.nextAt ? ` · next sync ${esc(inTime(p.nextAt))}` : ''}</p>`}
+  </div>`;
+}
+
+function inTime(isoDate: string, now = Date.now()) {
+  const minutes = Math.round((new Date(isoDate).getTime() - now) / 60_000);
+  return minutes <= 0 ? 'soon' : minutes < 120 ? `in ${minutes}m` : `in ${Math.round(minutes / 60)}h`;
+}
+
+export function renderLogs(lines: { at: string; level: string; text: string }[]): string {
+  const time = (at: string) => new Date(at).toLocaleString('en-CA', { hour12: false });
+  return `
+  <div class="details-body">
+    <h2>Logs</h2>
+    <p class="muted">The latest ${lines.length} lines since the service started. Full history: <code>journalctl -u game-deals</code></p>
+    <pre class="logs">${
+      lines.length
+        ? lines.map((l) => `<span class="log-${l.level}"><span class="muted">${esc(time(l.at))}</span> ${esc(l.text)}</span>`).join('\n')
+        : 'Nothing logged yet.'
+    }</pre>
+  </div>`;
 }
 
 function link(m: PageModel, change: Partial<{ good: boolean; hidden: boolean; page: number }>) {
@@ -179,8 +321,21 @@ export function renderPage(m: PageModel): string {
     <a href="/" class="${m.page === 'deals' ? 'active' : ''}">New deals</a>
     <a href="/waitlist" class="${m.page === 'waitlist' ? 'active' : ''}">Waitlist</a>
   </nav>
-  <span class="sync">${syncLine(m.lastSync)}</span>
+  <div class="header-right">
+    <span class="sync">${syncLine(m.lastSync)}</span>
+    <details class="menu">
+      <summary aria-label="Menu" title="Menu">⚙</summary>
+      <div class="menu-items">
+        <button type="button" data-open="/status/sync" data-refresh="2000">Sync progress</button>
+        <button type="button" data-open="/status/logs" data-refresh="5000">Logs</button>
+      </div>
+    </details>
+  </div>
 </header>
+<dialog id="modal">
+  <button type="button" class="close" aria-label="Close">×</button>
+  <div class="modal-content"></div>
+</dialog>
 <main>
   <div class="toolbar">
     ${m.page === 'deals' ? `<a class="toggle${m.goodOnly ? ' on' : ''}" href="${link(m, { good: !m.goodOnly })}" title="${esc(rule)}">
@@ -211,8 +366,60 @@ export function renderPage(m: PageModel): string {
 </html>`;
 }
 
-// Posts the hide/waitlist forms in place, so the list keeps its scroll position.
+// Posts the hide/waitlist forms in place, so the list keeps its scroll position. Titles, the sync progress and the
+// logs open in a modal that loads its content from the server; the progress and logs reload while it's open.
 const SCRIPT = `
+const modal = document.getElementById('modal');
+const content = modal.querySelector('.modal-content');
+let refresh = null;
+async function load(url) {
+  try {
+    const res = await fetch(url);
+    if (!modal.open || modal.dataset.url !== url) return;
+    const logs = content.querySelector('.logs');
+    const follow = !logs || logs.scrollHeight - logs.scrollTop - logs.clientHeight < 40;
+    const top = logs ? logs.scrollTop : 0;
+    content.innerHTML = res.ok ? await res.text() : '<p class="note">Couldn\\'t load this (' + res.status + ').</p>';
+    const next = content.querySelector('.logs');
+    if (next) next.scrollTop = follow ? next.scrollHeight : top;
+  } catch {
+    if (modal.open) content.innerHTML = '<p class="note">Couldn\\'t reach the service.</p>';
+  }
+}
+function openModal(url, every) {
+  clearInterval(refresh);
+  modal.dataset.url = url;
+  modal.classList.toggle('wide', !!every);
+  content.innerHTML = '<p class="note">Loading…</p>';
+  if (!modal.open) modal.showModal();
+  load(url);
+  if (every) refresh = setInterval(() => load(url), every);
+}
+modal.addEventListener('close', () => {
+  if (modal.open) return;
+  clearInterval(refresh);
+  delete modal.dataset.url;
+});
+modal.addEventListener('click', (event) => {
+  if (event.target === modal || event.target.closest('.close')) modal.close();
+});
+document.addEventListener('click', (event) => {
+  const title = event.target.closest('a[data-details]');
+  if (title && !event.metaKey && !event.ctrlKey && !event.shiftKey && event.button === 0) {
+    event.preventDefault();
+    openModal('/games/' + title.closest('.deal').dataset.id);
+    return;
+  }
+  const item = event.target.closest('[data-open]');
+  if (item) {
+    item.closest('details').open = false;
+    openModal(item.dataset.open, Number(item.dataset.refresh) || 0);
+    return;
+  }
+  const menu = document.querySelector('.menu[open]');
+  if (menu && !menu.contains(event.target)) menu.open = false;
+});
+
 const showHidden = document.body.dataset.showHidden === '1';
 const onWaitlist = document.body.dataset.page === 'waitlist';
 document.addEventListener('submit', async (event) => {
@@ -252,7 +459,7 @@ a { color: inherit; }
 header { position: sticky; top: 0; z-index: 1; display: flex; justify-content: space-between; align-items: center;
   gap: 16px; padding: 12px 24px; background: rgba(17, 20, 24, .92); backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--line); }
-header nav { display: flex; gap: 18px; align-items: center; }
+header nav, .header-right { display: flex; gap: 18px; align-items: center; }
 header nav a { text-decoration: none; color: var(--muted); }
 header nav a.active { color: var(--text); }
 .sync { color: var(--muted); font-size: 12px; }
@@ -293,6 +500,49 @@ code { color: var(--warn); }
   background: transparent; color: var(--text); cursor: pointer; font: inherit; }
 .actions button:hover { border-color: var(--accent); }
 .actions button.on { color: var(--warn); border-color: var(--warn); }
+.menu { position: relative; }
+.menu summary { list-style: none; cursor: pointer; font-size: 18px; line-height: 1; padding: 4px 6px; border-radius: 6px;
+  color: var(--muted); }
+.menu summary::-webkit-details-marker { display: none; }
+.menu summary:hover, .menu[open] summary { color: var(--text); background: var(--panel); }
+.menu-items { position: absolute; right: 0; top: calc(100% + 6px); min-width: 160px; display: grid; padding: 4px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 8px; box-shadow: 0 8px 24px rgba(0, 0, 0, .4); }
+.menu-items button { text-align: left; padding: 7px 10px; border: 0; border-radius: 5px; background: transparent;
+  color: var(--text); font: inherit; cursor: pointer; }
+.menu-items button:hover { background: var(--line); }
+dialog { width: min(640px, calc(100vw - 32px)); max-height: calc(100vh - 48px); padding: 0; overflow: auto;
+  background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; }
+dialog.wide { width: min(900px, calc(100vw - 32px)); }
+dialog::backdrop { background: rgba(0, 0, 0, .6); }
+dialog .close { position: sticky; top: 8px; float: right; margin: 8px 8px 0 0; z-index: 1; width: 30px; height: 30px;
+  border: 0; border-radius: 50%; background: rgba(0, 0, 0, .55); color: var(--text); font-size: 18px; cursor: pointer; }
+.details-cover { display: block; width: 100%; aspect-ratio: 460 / 215; object-fit: cover; background: var(--line); }
+.details-body { padding: 16px 20px 20px; }
+.details-body h2 { margin: 0 0 4px; font-size: 20px; }
+.details-body h3 { margin: 18px 0 6px; font-size: 13px; color: var(--muted); text-transform: uppercase;
+  letter-spacing: .04em; }
+.details-links { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+.button { padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; text-decoration: none; }
+.button:hover { border-color: var(--accent); }
+.button.primary { background: var(--accent); border-color: var(--accent); color: var(--bg); font-weight: 600; }
+.details-table { width: 100%; border-collapse: collapse; }
+.details-table th { text-align: left; font-weight: 500; }
+.details-table th, .details-table td { padding: 6px 8px 6px 0; border-bottom: 1px solid var(--line); }
+.details-table td:last-child { text-align: right; }
+.details-table .now { font-size: 14px; }
+.muted { color: var(--muted); }
+.note { color: var(--muted); font-size: 12px; margin: 8px 0 0; }
+.modal-content > .note { padding: 24px 20px; }
+.steps { list-style: none; margin: 16px 0; padding: 0; display: grid; gap: 14px; }
+.step-head { display: flex; justify-content: space-between; margin-bottom: 6px; }
+.step-pending .step-head > span:first-child { color: var(--muted); }
+.bar { height: 8px; border-radius: 999px; background: var(--bg); overflow: hidden; }
+.bar span { display: block; height: 100%; background: var(--accent); transition: width .4s; }
+.step-done .bar span { background: var(--good); }
+.logs { margin: 12px 0 0; padding: 12px; max-height: 60vh; overflow: auto; background: var(--bg); border-radius: 6px;
+  font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; word-break: break-word; }
+.log-warn { color: var(--warn); }
+.log-error { color: var(--bad); }
 footer { max-width: 1100px; margin: 0 auto; padding: 0 24px 32px; color: var(--muted); font-size: 12px; }
 .empty { color: var(--muted); padding: 32px 0; text-align: center; }
 .pager { display: flex; justify-content: space-between; margin-top: 16px; color: var(--muted); }

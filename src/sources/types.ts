@@ -51,12 +51,24 @@ export interface Credit {
   url: string;
 }
 
+export interface StorePrice {
+  shopName: string;
+  price: number;
+  regular: number;
+  currency: string;
+  cut: number;
+  url: string;
+}
+
 export interface DealSource {
   name: 'itad' | 'cheapshark';
   // What the peak players number means for this source, shown in the pages.
   peakLabel: string;
   // Sites the data comes from, credited in the pages.
   credits: Credit[];
-  fetchDeals(hours: number): Promise<Deal[]>;
+  // onPage reports each page fetched, and how many there are when the source says.
+  fetchDeals(hours: number, onPage?: (page: number, pages: number | null) => void): Promise<Deal[]>;
   loadStats(games: StatsRequest[]): AsyncIterable<GameStats>;
+  // Every store's current price for a game, cheapest first; null when the source can't tell.
+  storePrices?(gameId: string): Promise<StorePrice[] | null>;
 }

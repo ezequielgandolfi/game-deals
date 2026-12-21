@@ -2,6 +2,7 @@ import type { Config } from './config.ts';
 import type { Store } from './db.ts';
 import { refreshRates } from './rates.ts';
 import type { DealSource } from './sources/types.ts';
+import { syncProgress } from './status.ts';
 import type { SteamLookup, SteamRequest } from './steam.ts';
 
 // Hours of deals to ask for: the initial lookback the first time, otherwise since the last good sync plus an hour,
@@ -23,6 +24,7 @@ export async function syncOnce(
 ): Promise<boolean> {
   const runId = store.startSync(source.name);
   const rescan = !!options.rescanDays;
+  syncProgress.start(options.rescanDays ?? null);
   let deals = 0;
   let stats = 0;
   try {
@@ -30,7 +32,8 @@ export async function syncOnce(
       ? options.rescanDays! * 24
       : lookbackHours(store.lastSuccessfulSync(source.name), config.sync.initialLookbackDays);
     console.log(`[sync] ${rescan ? 'rescanning' : 'fetching'} ${source.name} deals from the last ${hours}h`);
-    const found = await source.fetchDeals(hours);
+    syncProgress.step('deals', null);
+    const found = await source.fetchDeals(hours, (page, pages) => syncProgress.advance('deals', page, pages ?? undefined));
     for (const deal of found) store.saveDeal(deal);
     deals = found.length;
     console.log(`[sync] saved ${deals} deals`);
@@ -53,9 +56,10 @@ export async function syncOnce(
       rescan,
     );
     if (pending.length) console.log(`[sync] loading stats for ${pending.length} games`);
+    syncProgress.step('stats', pending.length);
     for await (const game of source.loadStats(pending)) {
       store.saveStats(game);
-      stats++;
+      syncProgress.advance('stats', ++stats);
       if (stats % 100 === 0) console.log(`[sync] stats ${stats}/${pending.length}`);
     }
     store.finishSync(runId, deals, stats, null);
@@ -66,6 +70,8 @@ export async function syncOnce(
     store.finishSync(runId, deals, stats, message);
     console.error(`[sync] failed: ${message}`);
     return false;
+  } finally {
+    syncProgress.finish();
   }
 }
 
@@ -77,13 +83,15 @@ export interface RescanRequest {
 // Runs before the stats, so a Steam app found by title also gets its peak players. Steam being down doesn't fail the
 // sync: unchecked games are retried next time.
 async function identifyGames(store: Store, steam: SteamLookup, pending: SteamRequest[]) {
+  syncProgress.step('steam', pending.length);
   if (!pending.length) return;
   console.log(`[sync] checking ${pending.length} games on Steam`);
   let done = 0;
   try {
     for await (const info of steam.identify(pending)) {
       store.saveSteamInfo(info);
-      if (++done % 100 === 0) console.log(`[sync] steam ${done}/${pending.length}`);
+      syncProgress.advance('steam', ++done);
+      if (done % 100 === 0) console.log(`[sync] steam ${done}/${pending.length}`);
     }
   } catch (err) {
     console.warn(`[sync] steam lookup stopped after ${done} games: ${err instanceof Error ? err.message : err}`);
@@ -105,6 +113,7 @@ export function startScheduler(
       rescan.done();
       rescan = null;
     }
+    syncProgress.scheduled(new Date(Date.now() + interval));
     setTimeout(tick, interval);
   };
   void tick();

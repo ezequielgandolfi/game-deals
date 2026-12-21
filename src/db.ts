@@ -112,6 +112,13 @@ export interface DealRow {
   url: string;
 }
 
+export interface RecordedLow {
+  price: number;
+  currency: string;
+  shop_name: string;
+  found_at: string;
+}
+
 export interface ListOptions {
   ranking: Ranking;
   goodOnly: boolean;
@@ -244,6 +251,30 @@ export class Store {
   }
 
   // Games never loaded, plus games in this sync's deals whose stats are stale (all of them when `refresh` is set).
+  // A game with its latest deal, and the lowest prices this service recorded over recent windows.
+  gameDetails(id: string, now = new Date()) {
+    const row = this.db
+      .prepare(
+        `SELECT g.*, d.* FROM games g JOIN deals d ON d.game_id = g.id WHERE g.id = ? ORDER BY d.found_at DESC LIMIT 1`,
+      )
+      .get(id) as DealRow | undefined;
+    if (!row) return null;
+    const low = this.db.prepare(
+      `SELECT price, currency, shop_name, found_at FROM deals WHERE game_id = ? AND found_at >= ?
+       ORDER BY price ASC, found_at DESC LIMIT 1`,
+    );
+    const lows = Object.fromEntries(
+      [30, 90, 365].map((days) => [
+        days,
+        (low.get(id, iso(new Date(now.getTime() - days * 86_400_000))) as RecordedLow | undefined) ?? null,
+      ]),
+    ) as Record<30 | 90 | 365, RecordedLow | null>;
+    const { since } = this.db.prepare('SELECT MIN(found_at) AS since FROM deals WHERE game_id = ?').get(id) as {
+      since: string;
+    };
+    return { row, lows, trackedSince: since };
+  }
+
   gamesNeedingStats(touchedIds: string[], maxAgeDays: number, refresh = false, now = new Date()) {
     const staleBefore = iso(new Date(now.getTime() - maxAgeDays * 86_400_000));
     const missing = this.db.prepare('SELECT id, appid FROM games WHERE stats_updated_at IS NULL').all() as {

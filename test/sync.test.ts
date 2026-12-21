@@ -7,6 +7,7 @@ import { createCheapSharkSource, type CheapSharkDeal } from '../src/sources/chea
 import type { PacedFetch } from '../src/sources/http.ts';
 import { steamCharts, steamSpy } from '../src/sources/players.ts';
 import type { Deal, DealSource, GameStats } from '../src/sources/types.ts';
+import { syncProgress } from '../src/status.ts';
 import { createSteamLookup, type SteamInfo, type SteamLookup } from '../src/steam.ts';
 import { lookbackHours, syncOnce } from '../src/sync.ts';
 
@@ -348,4 +349,63 @@ test('Steam marks DLCs with their base game, finding the app by exact title when
       { gameId: 'cs:6', appid: 2311920, kind: 'dlc', baseAppid: 1158310, baseTitle: 'Crusader Kings III' },
     ],
   );
+});
+
+test('a sync reports each step and how far it got', async () => {
+  const store = new Store(':memory:');
+  const reviews = { steamScore: 92, steamReviews: 50_000, metacritic: 88 };
+  const deals = [deal('cs:1', 'One', '2026-12-21T10:00:00.000Z', reviews), deal('cs:2', 'Two', '2026-12-21T10:00:00.000Z', reviews)];
+  await syncOnce(config, store, fakeSource(deals).source, fakeSteam({}, []), { rescanDays: 3 });
+
+  const progress = syncProgress.snapshot();
+  assert.equal(progress.running, false);
+  assert.equal(progress.rescanDays, 3);
+  assert.deepEqual(progress.steps.steam, { state: 'done', done: 2, total: 2 });
+  assert.deepEqual(progress.steps.stats, { state: 'done', done: 2, total: 2 });
+});
+
+test('game details bring the lowest recorded prices per window', () => {
+  const store = new Store(':memory:');
+  const now = new Date('2026-12-21T12:00:00.000Z');
+  const at = (daysAgo: number) => new Date(now.getTime() - daysAgo * 86_400_000).toISOString();
+  for (const [daysAgo, price] of [
+    [200, 3],
+    [60, 4],
+    [10, 6],
+    [1, 8],
+  ] as const) {
+    store.saveDeal({ ...deal('cs:1', 'Game', at(daysAgo), undefined), price });
+  }
+
+  const details = store.gameDetails('cs:1', now)!;
+
+  assert.equal(details.row.price, 8);
+  assert.deepEqual([details.lows[30]?.price, details.lows[90]?.price, details.lows[365]?.price], [6, 4, 3]);
+  assert.equal(details.trackedSince, at(200));
+  assert.equal(store.gameDetails('cs:2', now), null);
+});
+
+test('CheapShark store prices list every store, cheapest first, through its redirect links', async () => {
+  const { http: live, urls } = fakeFetch((url) =>
+    url.endsWith('/stores')
+      ? { body: [{ storeID: '1', storeName: 'Steam' }, { storeID: '7', storeName: 'GOG' }] }
+      : {
+          body: {
+            deals: [
+              { storeID: '1', dealID: 'a%3D', price: '9.99', retailPrice: '19.99', savings: '50.02' },
+              { storeID: '7', dealID: 'b%3D', price: '7.49', retailPrice: '19.99', savings: '62.53' },
+            ],
+          },
+        },
+  );
+  const source = createCheapSharkSource(config.cheapshark, { cheapshark: live, players: null, live });
+
+  const prices = await source.storePrices!('cs:612');
+
+  assert.ok(urls.some((u) => u.endsWith('/games?id=612')));
+  assert.deepEqual(prices, [
+    { shopName: 'GOG', price: 7.49, regular: 19.99, currency: 'USD', cut: 63, url: 'https://www.cheapshark.com/redirect?dealID=b%3D' },
+    { shopName: 'Steam', price: 9.99, regular: 19.99, currency: 'USD', cut: 50, url: 'https://www.cheapshark.com/redirect?dealID=a%3D' },
+  ]);
+  assert.equal(await source.storePrices!('itad:abc'), null);
 });
