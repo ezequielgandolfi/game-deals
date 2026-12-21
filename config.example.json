@@ -1,0 +1,30 @@
+{
+  "source": "cheapshark",
+  "server": { "host": "0.0.0.0", "port": 4300 },
+  "display": { "currency": "CAD" },
+  "sync": { "intervalMinutes": 60, "initialLookbackDays": 7, "statsMaxAgeDays": 7 },
+  "cheapshark": {
+    "userAgent": "game-deals/0.1",
+    "steamworksOnly": true,
+    "storeIds": [],
+    "steamspy": true,
+    "requestsPerMinute": 20
+  },
+  "itad": {
+    "apiKey": "",
+    "country": "CA",
+    "drm": [61],
+    "types": [1],
+    "shops": [],
+    "mature": false,
+    "requestsPerMinute": 120
+  },
+  "ranking": {
+    "minSteamReviews": 1000,
+    "minSteamScore": 70,
+    "minMetacritic": 70,
+    "requireMetacritic": false,
+    "minPeakPlayers": 0
+  },
+  "database": { "path": "./data/game-deals.db" }
+}

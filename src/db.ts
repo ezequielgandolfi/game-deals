@@ -1,0 +1,304 @@
+import { mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type { Ranking } from './config.ts';
+import type { Deal, GameStats } from './sources/types.ts';
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS games (
+  id TEXT PRIMARY KEY,
+  slug TEXT,
+  title TEXT NOT NULL,
+  image TEXT,
+  appid INTEGER,
+  release_date TEXT,
+  early_access INTEGER,
+  steam_score INTEGER,
+  steam_reviews INTEGER,
+  metacritic INTEGER,
+  peak_players INTEGER,
+  history_low REAL,
+  history_low_currency TEXT,
+  history_low_at TEXT,
+  stats_updated_at TEXT,
+  hidden_at TEXT,
+  waitlisted_at TEXT,
+  first_seen_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS games_appid ON games(appid);
+
+CREATE TABLE IF NOT EXISTS deals (
+  game_id TEXT NOT NULL REFERENCES games(id),
+  shop_id INTEGER NOT NULL,
+  shop_name TEXT NOT NULL,
+  price REAL NOT NULL,
+  regular REAL NOT NULL,
+  currency TEXT NOT NULL,
+  cut INTEGER NOT NULL,
+  voucher TEXT,
+  flag TEXT,
+  found_at TEXT NOT NULL,
+  expiry TEXT,
+  url TEXT NOT NULL,
+  PRIMARY KEY (game_id, shop_id, found_at)
+);
+CREATE INDEX IF NOT EXISTS deals_found_at ON deals(found_at);
+
+CREATE TABLE IF NOT EXISTS rates (
+  base TEXT NOT NULL,
+  quote TEXT NOT NULL,
+  rate REAL NOT NULL,
+  fetched_at TEXT NOT NULL,
+  PRIMARY KEY (base, quote)
+);
+
+CREATE TABLE IF NOT EXISTS sync_runs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  source TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  finished_at TEXT,
+  deals INTEGER NOT NULL DEFAULT 0,
+  stats INTEGER NOT NULL DEFAULT 0,
+  error TEXT
+);
+`;
+
+export interface DealRow {
+  id: string;
+  slug: string | null;
+  title: string;
+  image: string | null;
+  appid: number | null;
+  release_date: string | null;
+  early_access: number | null;
+  steam_score: number | null;
+  steam_reviews: number | null;
+  metacritic: number | null;
+  peak_players: number | null;
+  history_low: number | null;
+  history_low_currency: string | null;
+  history_low_at: string | null;
+  stats_updated_at: string | null;
+  hidden_at: string | null;
+  waitlisted_at: string | null;
+  shop_name: string;
+  price: number;
+  regular: number;
+  currency: string;
+  cut: number;
+  voucher: string | null;
+  flag: string | null;
+  found_at: string;
+  expiry: string | null;
+  url: string;
+}
+
+export interface ListOptions {
+  ranking: Ranking;
+  goodOnly: boolean;
+  showHidden: boolean;
+  waitlistOnly: boolean;
+  limit: number;
+  offset: number;
+}
+
+export interface SyncRun {
+  source: string;
+  started_at: string;
+  finished_at: string | null;
+  deals: number;
+  stats: number;
+  error: string | null;
+}
+
+const iso = (value: string | Date) => new Date(value).toISOString();
+
+export function rankingClause(r: Ranking): { sql: string; params: number[] } {
+  const metacritic = r.requireMetacritic ? 'g.metacritic >= ?' : '(g.metacritic IS NULL OR g.metacritic >= ?)';
+  return {
+    sql: `g.steam_reviews >= ? AND g.steam_score >= ? AND ${metacritic} AND COALESCE(g.peak_players, 0) >= ?`,
+    params: [r.minSteamReviews, r.minSteamScore, r.minMetacritic, r.minPeakPlayers],
+  };
+}
+
+const STATS_COLUMNS: Record<Exclude<keyof GameStats, 'gameId' | 'historyLow'>, string> = {
+  appid: 'appid',
+  releaseDate: 'release_date',
+  earlyAccess: 'early_access',
+  steamScore: 'steam_score',
+  steamReviews: 'steam_reviews',
+  metacritic: 'metacritic',
+  peakPlayers: 'peak_players',
+};
+
+export class Store {
+  readonly db: DatabaseSync;
+
+  constructor(path: string) {
+    if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
+    this.db = new DatabaseSync(path);
+    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
+    this.db.exec(SCHEMA);
+  }
+
+  saveDeal(deal: Deal, now = new Date()) {
+    this.db
+      .prepare(
+        `INSERT INTO games (id, slug, title, image, first_seen_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET slug = COALESCE(excluded.slug, games.slug), title = excluded.title,
+           image = COALESCE(excluded.image, games.image)`,
+      )
+      .run(deal.gameId, deal.slug, deal.title, deal.image, iso(now));
+    this.saveStats(
+      {
+        gameId: deal.gameId,
+        ...(deal.appid ? { appid: deal.appid } : {}),
+        ...(deal.reviews ?? {}),
+        ...(deal.releaseDate !== undefined ? { releaseDate: deal.releaseDate } : {}),
+        ...(deal.historyLow ? { historyLow: deal.historyLow } : {}),
+      },
+      false,
+    );
+    this.db
+      .prepare(
+        `INSERT INTO deals (game_id, shop_id, shop_name, price, regular, currency, cut, voucher, flag, found_at, expiry, url)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(game_id, shop_id, found_at) DO UPDATE SET price = excluded.price, regular = excluded.regular,
+           cut = excluded.cut, voucher = excluded.voucher, flag = excluded.flag, expiry = excluded.expiry, url = excluded.url`,
+      )
+      .run(
+        deal.gameId,
+        deal.shopId,
+        deal.shopName,
+        deal.price,
+        deal.regular,
+        deal.currency,
+        deal.cut,
+        deal.voucher,
+        deal.flag,
+        deal.foundAt,
+        deal.expiry,
+        deal.url,
+      );
+  }
+
+  // Sets only the fields the stats carry. `checked` stamps the game, so it isn't asked for again until it's stale.
+  saveStats(stats: GameStats, checked = true, now = new Date()) {
+    const sets: string[] = [];
+    const params: (string | number | null)[] = [];
+    for (const [key, column] of Object.entries(STATS_COLUMNS)) {
+      const value = stats[key as keyof typeof STATS_COLUMNS];
+      if (value === undefined) continue;
+      sets.push(`${column} = ?`);
+      params.push(typeof value === 'boolean' ? Number(value) : value);
+    }
+    if (stats.historyLow !== undefined) {
+      sets.push('history_low = ?', 'history_low_currency = ?', 'history_low_at = ?');
+      params.push(stats.historyLow?.price ?? null, stats.historyLow?.currency ?? null, stats.historyLow?.at ?? null);
+    }
+    if (checked) {
+      sets.push('stats_updated_at = ?');
+      params.push(iso(now));
+    }
+    if (sets.length) this.db.prepare(`UPDATE games SET ${sets.join(', ')} WHERE id = ?`).run(...params, stats.gameId);
+    if (stats.appid) this.inheritFlags(stats.gameId, stats.appid);
+  }
+
+  // Games from another source with the same Steam app pass their hidden/waitlist flags on, so switching sources keeps them.
+  private inheritFlags(gameId: string, appid: number) {
+    this.db
+      .prepare(
+        `UPDATE games SET
+           hidden_at = COALESCE(hidden_at,
+             (SELECT MAX(o.hidden_at) FROM games o WHERE o.appid = ? AND o.id != games.id)),
+           waitlisted_at = COALESCE(waitlisted_at,
+             (SELECT MAX(o.waitlisted_at) FROM games o WHERE o.appid = ? AND o.id != games.id))
+         WHERE id = ?`,
+      )
+      .run(appid, appid, gameId);
+  }
+
+  gamesNeedingStats(touchedIds: string[], maxAgeDays: number, now = new Date()) {
+    const staleBefore = iso(new Date(now.getTime() - maxAgeDays * 86_400_000));
+    const missing = this.db.prepare('SELECT id, appid FROM games WHERE stats_updated_at IS NULL').all() as {
+      id: string;
+      appid: number | null;
+    }[];
+    const seen = new Set(missing.map((g) => g.id));
+    const stale = this.db.prepare('SELECT id, appid FROM games WHERE id = ? AND stats_updated_at < ?');
+    const result = missing.map((g) => ({ gameId: g.id, appid: g.appid }));
+    for (const id of new Set(touchedIds)) {
+      if (seen.has(id)) continue;
+      const row = stale.get(id, staleBefore) as { id: string; appid: number | null } | undefined;
+      if (row) result.push({ gameId: row.id, appid: row.appid });
+    }
+    return result;
+  }
+
+  setFlag(id: string, flag: 'hidden' | 'waitlisted', on: boolean) {
+    const column = flag === 'hidden' ? 'hidden_at' : 'waitlisted_at';
+    const value = on ? iso(new Date()) : null;
+    const game = this.db.prepare('SELECT appid FROM games WHERE id = ?').get(id) as { appid: number | null } | undefined;
+    if (game?.appid) this.db.prepare(`UPDATE games SET ${column} = ? WHERE appid = ?`).run(value, game.appid);
+    this.db.prepare(`UPDATE games SET ${column} = ? WHERE id = ?`).run(value, id);
+  }
+
+  listDeals(o: ListOptions): { rows: DealRow[]; total: number } {
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+    if (!o.showHidden) where.push('g.hidden_at IS NULL');
+    if (o.waitlistOnly) where.push('g.waitlisted_at IS NOT NULL');
+    if (o.goodOnly) {
+      const ranking = rankingClause(o.ranking);
+      where.push(ranking.sql);
+      params.push(...ranking.params);
+    }
+    const from = `
+      FROM games g
+      JOIN (
+        SELECT *, ROW_NUMBER() OVER (PARTITION BY game_id ORDER BY found_at DESC) AS n FROM deals
+      ) d ON d.game_id = g.id AND d.n = 1
+      ${where.length ? `WHERE ${where.join(' AND ')}` : ''}`;
+    const total = (this.db.prepare(`SELECT COUNT(*) AS total ${from}`).get(...params) as { total: number }).total;
+    const rows = this.db
+      .prepare(`SELECT g.*, d.* ${from} ORDER BY d.found_at DESC LIMIT ? OFFSET ?`)
+      .all(...params, o.limit, o.offset) as unknown as DealRow[];
+    return { rows, total };
+  }
+
+  saveRate(base: string, quote: string, rate: number, now = new Date()) {
+    this.db
+      .prepare('INSERT OR REPLACE INTO rates (base, quote, rate, fetched_at) VALUES (?, ?, ?, ?)')
+      .run(base, quote, rate, iso(now));
+  }
+
+  rates(): { base: string; quote: string; rate: number; fetched_at: string }[] {
+    return this.db.prepare('SELECT * FROM rates').all() as never;
+  }
+
+  lastSuccessfulSync(source: string): string | null {
+    const row = this.db
+      .prepare(
+        `SELECT started_at FROM sync_runs WHERE source = ? AND finished_at IS NOT NULL AND error IS NULL
+         ORDER BY id DESC LIMIT 1`,
+      )
+      .get(source) as { started_at: string } | undefined;
+    return row?.started_at ?? null;
+  }
+
+  lastSync(): SyncRun | null {
+    return (this.db.prepare('SELECT * FROM sync_runs ORDER BY id DESC LIMIT 1').get() as SyncRun | undefined) ?? null;
+  }
+
+  startSync(source: string, now = new Date()): number {
+    return Number(
+      this.db.prepare('INSERT INTO sync_runs (source, started_at) VALUES (?, ?)').run(source, iso(now)).lastInsertRowid,
+    );
+  }
+
+  finishSync(id: number, deals: number, stats: number, error: string | null) {
+    this.db
+      .prepare('UPDATE sync_runs SET finished_at = ?, deals = ?, stats = ?, error = ? WHERE id = ?')
+      .run(iso(new Date()), deals, stats, error, id);
+  }
+}

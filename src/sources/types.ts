@@ -1,0 +1,54 @@
+export interface Deal {
+  gameId: string;
+  title: string;
+  slug: string | null;
+  image: string | null;
+  appid: number | null;
+  shopId: number;
+  shopName: string;
+  price: number;
+  regular: number;
+  currency: string;
+  cut: number;
+  voucher: string | null;
+  flag: 'H' | 'N' | 'S' | null;
+  foundAt: string;
+  expiry: string | null;
+  url: string;
+  // Sources that list review data with the deal fill these, so a game ranks before its stats load.
+  reviews?: { steamScore: number | null; steamReviews: number | null; metacritic: number | null };
+  releaseDate?: string | null;
+  historyLow?: HistoryLow | null;
+}
+
+export interface HistoryLow {
+  price: number;
+  currency: string;
+  at: string | null;
+}
+
+// Only the fields a source knows are set; the rest keep what's stored.
+export interface GameStats {
+  gameId: string;
+  appid?: number | null;
+  releaseDate?: string | null;
+  earlyAccess?: boolean;
+  steamScore?: number | null;
+  steamReviews?: number | null;
+  metacritic?: number | null;
+  peakPlayers?: number | null;
+  historyLow?: HistoryLow | null;
+}
+
+export interface StatsRequest {
+  gameId: string;
+  appid: number | null;
+}
+
+export interface DealSource {
+  name: 'itad' | 'cheapshark';
+  // What the peak players number means for this source, shown in the pages.
+  peakLabel: string;
+  fetchDeals(hours: number): Promise<Deal[]>;
+  loadStats(games: StatsRequest[]): AsyncIterable<GameStats>;
+}

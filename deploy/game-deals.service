@@ -1,0 +1,22 @@
+[Unit]
+Description=Game Deals (IsThereAnyDeal sync and web pages)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=game-deals
+Group=game-deals
+EnvironmentFile=/etc/game-deals/game-deals.env
+WorkingDirectory=/opt/game-deals/app
+ExecStart=/opt/game-deals/node/bin/node --disable-warning=ExperimentalWarning src/main.ts
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/game-deals
+
+[Install]
+WantedBy=multi-user.target
