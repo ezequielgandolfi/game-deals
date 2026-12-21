@@ -14,12 +14,17 @@ The first sync loads the last `sync.initialLookbackDays` of deals; later ones lo
 
 - **`cheapshark`** (default, no key): deals from official stores only, no keyshops, via the
   [CheapShark API](https://apidocs.cheapshark.com/). Prices are in USD and shown converted (≈) to `display.currency`
-  with daily ECB rates from [Frankfurter](https://frankfurter.dev). Peak players are yesterday's peak from
-  [SteamSpy](https://steamspy.com). Store links go through CheapShark's redirect, as its terms require.
+  with daily ECB rates from [Frankfurter](https://frankfurter.dev). Peak players are the all-time peak and its month
+  from [SteamCharts](https://steamcharts.com), or yesterday's peak from [SteamSpy](https://steamspy.com) with
+  `cheapshark.players`. Store links go through CheapShark's redirect, as its terms require.
 - **`itad`**: [IsThereAnyDeal](https://docs.isthereanydeal.com/), with prices in your country's currency and all-time
   peak players. Needs an API key (`itad.apiKey` or `ITAD_API_KEY`).
 
 Hidden and waitlisted games keep their flags when you switch sources, matched by Steam app.
+
+Each new game is checked once on Steam to tell games from DLCs. DLCs get a *DLC of …* tag and are left out of
+*Good ranked only*. A deal without a Steam app is matched by its exact title; editions Steam sells as packages
+(e.g. *Deluxe Edition*) stay unknown, and since they have no reviews they don't rank either.
 
 ## Run locally
 
@@ -31,6 +36,9 @@ npm start                            # http://localhost:4300
 ```
 
 `npm run sync` runs one sync and exits; `npm test` runs the tests.
+
+`npm run sync -- --rescan-days 14` rescans instead: it fetches the deals of the last 14 days and refreshes the stats
+and Steam info of every game in them, even ones that are up to date. Useful after an update that collects new data.
 
 CheapShark asks for a User-Agent that identifies the app. If it answers 403, add a way to reach you to
 `cheapshark.userAgent`, e.g. `game-deals/0.1 (you@example.com)`.
@@ -46,8 +54,9 @@ CheapShark asks for a User-Agent that identifies the app. If it answers 403, add
 | `sync.statsMaxAgeDays` | `7` | Stats of a game with a new deal are refreshed when older than this |
 | `cheapshark.steamworksOnly` | `true` | Only deals that redeem on Steam |
 | `cheapshark.storeIds` | `[]` | [Store IDs](https://www.cheapshark.com/api/1.0/stores), empty for all |
-| `cheapshark.steamspy` | `true` | Load peak players from SteamSpy |
+| `cheapshark.players` | `steamcharts` | Peak players: `steamcharts` (all-time), `steamspy` (yesterday) or `off` |
 | `cheapshark.requestsPerMinute` | `20` | CheapShark blocks apps that call it too often |
+| `steam.requestsPerMinute` | `40` | Steam allows about 200 per 5 minutes |
 | `itad.country` | `CA` | Prices and currency |
 | `itad.drm` | `[61]` | DRM filter (61 = Steam) |
 | `itad.types` | `[1]` | 1 game, 2 DLC, 3 package |
@@ -56,7 +65,7 @@ CheapShark asks for a User-Agent that identifies the app. If it answers 403, add
 | `ranking.minSteamScore` | `70` | |
 | `ranking.minMetacritic` | `70` | Only applied when the game has a Metascore… |
 | `ranking.requireMetacritic` | `false` | …unless this is `true` |
-| `ranking.minPeakPlayers` | `0` | |
+| `ranking.minPeakPlayers` | `0` | Compared with whichever peak `players` loads |
 
 ## Install on Debian/Ubuntu
 
@@ -67,7 +76,15 @@ sudo ./deploy/install.sh
 ```
 
 It serves on port 4300 (zflow uses 4000 and 4100), keeps its own Node in `/opt/game-deals/node`, the database in
-`/var/lib/game-deals` and the config in `/etc/game-deals`. Run it again after a `git pull` to update;
-`--api-key <key>` stores an ITAD key, `--uninstall` removes it (`--purge` also deletes the data).
+`/var/lib/game-deals` and the config in `/etc/game-deals`. Run it again to update:
 
-Data: [CheapShark](https://www.cheapshark.com), [SteamSpy](https://steamspy.com), [Frankfurter](https://frankfurter.dev).
+```bash
+curl -fsSL https://github.com/ezequielgandolfi/game-deals/archive/refs/heads/main.tar.gz | tar -xz -C /tmp && sudo bash /tmp/game-deals-main/deploy/install.sh
+```
+
+An update asks whether to rescan recent deals and how many days back (up to 104); the service runs the rescan in
+the background after it restarts. `--rescan <days>` or `--no-rescan` answer it up front, `--api-key <key>` stores an
+ITAD key, and `--uninstall` removes the service (`--purge` also deletes the data).
+
+Data: [CheapShark](https://www.cheapshark.com), [Steam](https://store.steampowered.com), [SteamCharts](https://steamcharts.com), [SteamSpy](https://steamspy.com),
+[Frankfurter](https://frankfurter.dev).

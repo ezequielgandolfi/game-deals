@@ -1,0 +1,109 @@
+import { pacedFetch, type PacedFetch } from './sources/http.ts';
+
+const SEARCH_URL = 'https://store.steampowered.com/api/storesearch/';
+const ITEMS_URL = 'https://api.steampowered.com/IStoreBrowseService/GetItems/v1/';
+const ITEMS_PER_CALL = 100;
+
+// Steam's EStoreAppType values; anything not listed is stored as 'other'.
+const KINDS: Record<number, string> = { 0: 'game', 1: 'demo', 2: 'mod', 4: 'dlc', 6: 'software', 11: 'soundtrack', 13: 'tool' };
+
+export interface SteamRequest {
+  gameId: string;
+  title: string;
+  appid: number | null;
+}
+
+export interface SteamInfo {
+  gameId: string;
+  appid: number | null;
+  // null when Steam doesn't know the app, e.g. editions sold as packages.
+  kind: string | null;
+  baseAppid: number | null;
+  baseTitle: string | null;
+}
+
+export interface SteamLookup {
+  identify(games: SteamRequest[]): AsyncIterable<SteamInfo>;
+}
+
+interface StoreItem {
+  id: number;
+  success: number;
+  name?: string;
+  type?: number;
+  related_items?: { parent_appid?: number };
+}
+
+export const normalizeTitle = (title: string) =>
+  title
+    .replace(/[®™©]/g, '')
+    .replace(/&/g, ' and ')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+
+export function createSteamLookup(config: { requestsPerMinute: number }, http?: PacedFetch): SteamLookup {
+  const steam = http ?? pacedFetch('steam', config.requestsPerMinute);
+
+  async function items(appids: number[]): Promise<Map<number, StoreItem>> {
+    const input = {
+      ids: appids.map((appid) => ({ appid })),
+      context: { language: 'english', country_code: 'US' },
+      data_request: { include_related_items: true },
+    };
+    const res = await steam.json<{ response: { store_items?: StoreItem[] } }>(
+      `${ITEMS_URL}?input_json=${encodeURIComponent(JSON.stringify(input))}`,
+    );
+    return new Map((res?.body.response.store_items ?? []).map((item) => [item.id, item]));
+  }
+
+  // Steam's search trips over punctuation, so it gets the plain words. Only an exact title match counts, so an
+  // edition or a sequel never borrows another app.
+  async function search(title: string): Promise<number | null> {
+    const wanted = normalizeTitle(title);
+    const url = `${SEARCH_URL}?${new URLSearchParams({ term: wanted, cc: 'US', l: 'english' })}`;
+    const res = await steam.json<{ items?: { type: string; id: number; name: string }[] }>(url);
+    return res?.body.items?.find((i) => i.type === 'app' && normalizeTitle(i.name) === wanted)?.id ?? null;
+  }
+
+  async function* describe(games: (SteamRequest & { appid: number })[]): AsyncGenerator<SteamInfo> {
+    for (let i = 0; i < games.length; i += ITEMS_PER_CALL) {
+      const batch = games.slice(i, i + ITEMS_PER_CALL);
+      const found = await items([...new Set(batch.map((g) => g.appid))]);
+      const parents = [...found.values()]
+        .map((item) => item.related_items?.parent_appid)
+        .filter((id): id is number => !!id && !found.has(id));
+      const parentItems = parents.length ? await items([...new Set(parents)]) : new Map<number, StoreItem>();
+      for (const game of batch) {
+        const item = found.get(game.appid);
+        const known = item?.success === 1 && item.type !== undefined;
+        const baseAppid = known ? (item.related_items?.parent_appid ?? null) : null;
+        yield {
+          gameId: game.gameId,
+          appid: game.appid,
+          kind: known ? (KINDS[item.type!] ?? 'other') : null,
+          baseAppid,
+          baseTitle: baseAppid ? ((found.get(baseAppid) ?? parentItems.get(baseAppid))?.name ?? null) : null,
+        };
+      }
+    }
+  }
+
+  return {
+    async *identify(games) {
+      const linked = games.filter((g): g is SteamRequest & { appid: number } => g.appid != null);
+      yield* describe(linked);
+
+      const resolved: (SteamRequest & { appid: number })[] = [];
+      for (const game of games.filter((g) => g.appid == null)) {
+        const appid = await search(game.title);
+        if (appid) resolved.push({ ...game, appid });
+        else yield { gameId: game.gameId, appid: null, kind: null, baseAppid: null, baseTitle: null };
+        if (resolved.length === ITEMS_PER_CALL) yield* describe(resolved.splice(0));
+      }
+      yield* describe(resolved);
+    },
+  };
+}

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import type { PlayersOption } from './sources/players.ts';
 
 export interface Ranking {
   minSteamReviews: number;
@@ -14,7 +15,14 @@ export interface Config {
   server: { host: string; port: number };
   display: { currency: string };
   sync: { intervalMinutes: number; initialLookbackDays: number; statsMaxAgeDays: number };
-  cheapshark: { userAgent: string; steamworksOnly: boolean; storeIds: number[]; steamspy: boolean; requestsPerMinute: number };
+  cheapshark: {
+    userAgent: string;
+    steamworksOnly: boolean;
+    storeIds: number[];
+    players: PlayersOption;
+    requestsPerMinute: number;
+  };
+  steam: { requestsPerMinute: number };
   itad: {
     apiKey: string;
     country: string;
@@ -33,7 +41,8 @@ export const defaults: Config = {
   server: { host: '0.0.0.0', port: 4300 },
   display: { currency: 'CAD' },
   sync: { intervalMinutes: 60, initialLookbackDays: 7, statsMaxAgeDays: 7 },
-  cheapshark: { userAgent: 'game-deals/0.1', steamworksOnly: true, storeIds: [], steamspy: true, requestsPerMinute: 20 },
+  cheapshark: { userAgent: 'game-deals/0.1', steamworksOnly: true, storeIds: [], players: 'steamcharts', requestsPerMinute: 20 },
+  steam: { requestsPerMinute: 40 },
   itad: { apiKey: '', country: 'CA', drm: [61], types: [1], shops: [], mature: false, requestsPerMinute: 120 },
   ranking: { minSteamReviews: 1000, minSteamScore: 70, minMetacritic: 70, requireMetacritic: false, minPeakPlayers: 0 },
   database: { path: './data/game-deals.db' },
@@ -48,6 +57,7 @@ export function loadConfig(path = process.env.GAME_DEALS_CONFIG ?? 'config.json'
     display: { ...defaults.display, ...file.display },
     sync: { ...defaults.sync, ...file.sync },
     cheapshark: { ...defaults.cheapshark, ...file.cheapshark },
+    steam: { ...defaults.steam, ...file.steam },
     itad: { ...defaults.itad, ...file.itad },
     ranking: { ...defaults.ranking, ...file.ranking },
     database: { ...defaults.database, ...file.database },
@@ -59,6 +69,9 @@ export function loadConfig(path = process.env.GAME_DEALS_CONFIG ?? 'config.json'
   if (env.DB_PATH) config.database.path = env.DB_PATH;
   if (config.source !== 'cheapshark' && config.source !== 'itad') {
     throw new Error(`Unknown source "${config.source}": use "cheapshark" or "itad"`);
+  }
+  if (!['steamcharts', 'steamspy', 'off'].includes(config.cheapshark.players)) {
+    throw new Error(`Unknown cheapshark.players "${config.cheapshark.players}": use "steamcharts", "steamspy" or "off"`);
   }
   config.database.path = resolve(config.database.path);
   return config;

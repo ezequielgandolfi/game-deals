@@ -3,6 +3,16 @@ import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Ranking } from './config.ts';
 import type { Deal, GameStats } from './sources/types.ts';
+import type { SteamInfo, SteamRequest } from './steam.ts';
+
+// Columns added after the first release; created on databases that predate them.
+const ADDED_COLUMNS: Record<string, string> = {
+  kind: 'TEXT',
+  base_appid: 'INTEGER',
+  base_title: 'TEXT',
+  steam_checked_at: 'TEXT',
+  peak_at: 'TEXT',
+};
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS games (
@@ -17,10 +27,15 @@ CREATE TABLE IF NOT EXISTS games (
   steam_reviews INTEGER,
   metacritic INTEGER,
   peak_players INTEGER,
+  peak_at TEXT,
   history_low REAL,
   history_low_currency TEXT,
   history_low_at TEXT,
   stats_updated_at TEXT,
+  kind TEXT,
+  base_appid INTEGER,
+  base_title TEXT,
+  steam_checked_at TEXT,
   hidden_at TEXT,
   waitlisted_at TEXT,
   first_seen_at TEXT NOT NULL
@@ -75,10 +90,14 @@ export interface DealRow {
   steam_reviews: number | null;
   metacritic: number | null;
   peak_players: number | null;
+  peak_at: string | null;
   history_low: number | null;
   history_low_currency: string | null;
   history_low_at: string | null;
   stats_updated_at: string | null;
+  kind: string | null;
+  base_appid: number | null;
+  base_title: string | null;
   hidden_at: string | null;
   waitlisted_at: string | null;
   shop_name: string;
@@ -116,7 +135,8 @@ const iso = (value: string | Date) => new Date(value).toISOString();
 export function rankingClause(r: Ranking): { sql: string; params: number[] } {
   const metacritic = r.requireMetacritic ? 'g.metacritic >= ?' : '(g.metacritic IS NULL OR g.metacritic >= ?)';
   return {
-    sql: `g.steam_reviews >= ? AND g.steam_score >= ? AND ${metacritic} AND COALESCE(g.peak_players, 0) >= ?`,
+    sql: `g.steam_reviews >= ? AND g.steam_score >= ? AND ${metacritic} AND COALESCE(g.peak_players, 0) >= ?
+      AND (g.kind IS NULL OR g.kind = 'game')`,
     params: [r.minSteamReviews, r.minSteamScore, r.minMetacritic, r.minPeakPlayers],
   };
 }
@@ -129,6 +149,7 @@ const STATS_COLUMNS: Record<Exclude<keyof GameStats, 'gameId' | 'historyLow'>, s
   steamReviews: 'steam_reviews',
   metacritic: 'metacritic',
   peakPlayers: 'peak_players',
+  peakAt: 'peak_at',
 };
 
 export class Store {
@@ -139,6 +160,10 @@ export class Store {
     this.db = new DatabaseSync(path);
     this.db.exec('PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA);
+    const columns = new Set((this.db.prepare('PRAGMA table_info(games)').all() as { name: string }[]).map((c) => c.name));
+    for (const [name, type] of Object.entries(ADDED_COLUMNS)) {
+      if (!columns.has(name)) this.db.exec(`ALTER TABLE games ADD COLUMN ${name} ${type}`);
+    }
   }
 
   saveDeal(deal: Deal, now = new Date()) {
@@ -218,21 +243,46 @@ export class Store {
       .run(appid, appid, gameId);
   }
 
-  gamesNeedingStats(touchedIds: string[], maxAgeDays: number, now = new Date()) {
+  // Games never loaded, plus games in this sync's deals whose stats are stale (all of them when `refresh` is set).
+  gamesNeedingStats(touchedIds: string[], maxAgeDays: number, refresh = false, now = new Date()) {
     const staleBefore = iso(new Date(now.getTime() - maxAgeDays * 86_400_000));
     const missing = this.db.prepare('SELECT id, appid FROM games WHERE stats_updated_at IS NULL').all() as {
       id: string;
       appid: number | null;
     }[];
     const seen = new Set(missing.map((g) => g.id));
-    const stale = this.db.prepare('SELECT id, appid FROM games WHERE id = ? AND stats_updated_at < ?');
+    const stale = this.db.prepare('SELECT id, appid FROM games WHERE id = ? AND (? OR stats_updated_at < ?)');
     const result = missing.map((g) => ({ gameId: g.id, appid: g.appid }));
     for (const id of new Set(touchedIds)) {
       if (seen.has(id)) continue;
-      const row = stale.get(id, staleBefore) as { id: string; appid: number | null } | undefined;
+      const row = stale.get(id, Number(refresh), staleBefore) as { id: string; appid: number | null } | undefined;
       if (row) result.push({ gameId: row.id, appid: row.appid });
     }
     return result;
+  }
+
+  // Only games with a deal in this sync: never checked, or unknown to Steam last time and worth another try
+  // (all of them when `recheck` is set). Games with a Steam app come first, since they're looked up in batches.
+  gamesNeedingSteamInfo(touchedIds: string[], retryUnknownAfterDays: number, recheck = false, now = new Date()) {
+    const retryBefore = iso(new Date(now.getTime() - retryUnknownAfterDays * 86_400_000));
+    const query = this.db.prepare(
+      `SELECT id AS gameId, title, appid FROM games
+       WHERE id = ? AND (? OR steam_checked_at IS NULL OR (kind IS NULL AND steam_checked_at < ?))`,
+    );
+    const games = [...new Set(touchedIds)]
+      .map((id) => query.get(id, Number(recheck), retryBefore) as unknown as SteamRequest | undefined)
+      .filter((g) => g !== undefined);
+    return games.sort((a, b) => Number(a.appid == null) - Number(b.appid == null));
+  }
+
+  saveSteamInfo(info: SteamInfo, now = new Date()) {
+    this.db
+      .prepare(
+        `UPDATE games SET appid = COALESCE(appid, ?), kind = ?, base_appid = ?, base_title = ?, steam_checked_at = ?
+         WHERE id = ?`,
+      )
+      .run(info.appid, info.kind, info.baseAppid, info.baseTitle, iso(now), info.gameId);
+    if (info.appid) this.inheritFlags(info.gameId, info.appid);
   }
 
   setFlag(id: string, flag: 'hidden' | 'waitlisted', on: boolean) {

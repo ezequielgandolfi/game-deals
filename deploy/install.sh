@@ -3,8 +3,10 @@
 #
 #   sudo ./deploy/install.sh
 #   sudo ./deploy/install.sh --port 4300 --host 0.0.0.0 --api-key <ITAD key>
+#   sudo ./deploy/install.sh --rescan 7
 #
-# Running it again deploys the checkout over the current install, keeping the database, config and API key.
+# Running it again deploys the checkout over the current install, keeping the database, config and API key. On an
+# update it asks whether to rescan recent deals, so games already stored get what the new version collects.
 # The default port (4300) stays clear of zflow, which uses 4000 and 4100 on the same machine.
 set -euo pipefail
 
@@ -19,6 +21,7 @@ SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT=""
 HOST=""
 API_KEY=""
+RESCAN=""
 UNINSTALL=false
 PURGE=false
 
@@ -29,6 +32,8 @@ Usage: sudo deploy/install.sh [options]
   --api-key <key>   IsThereAnyDeal API key, only needed with "source": "itad" (replaces the stored one)
   --port <port>     Port the pages are served on (default 4300; only used on the first install)
   --host <address>  Address to listen on (default 0.0.0.0; only used on the first install)
+  --rescan <days>   After deploying, rescan the deals of the last <days> days and refresh their games' stats
+  --no-rescan       Don't ask about a rescan
   --uninstall       Remove the service, keeping the database and config
   --purge           With --uninstall, also delete the database and config
 EOF
@@ -45,6 +50,8 @@ while [ $# -gt 0 ]; do
     --api-key) API_KEY="${2:-}" && shift ;;
     --port) PORT="${2:-}" && shift ;;
     --host) HOST="${2:-}" && shift ;;
+    --rescan) RESCAN="${2:-}" && shift ;;
+    --no-rescan) RESCAN=0 ;;
     --uninstall) UNINSTALL=true ;;
     --purge) PURGE=true ;;
     -h | --help) usage && exit 0 ;;
@@ -86,6 +93,22 @@ esac
 
 first_install=false
 [ -f "$ENV_FILE" ] || first_install=true
+
+# CheapShark only looks back 2500 hours (about 104 days). The first install skips the question: its first sync
+# already loads the initial lookback.
+valid_days() { [[ "$1" =~ ^[0-9]+$ ]] && [ "$1" -le 104 ]; }
+if [ -z "$RESCAN" ] && ! $first_install && [ -t 0 ]; then
+  read -rp "Rescan recent deals, refreshing the stats of the games in them? [y/N] " answer
+  if [[ "$answer" =~ ^[Yy] ]]; then
+    while :; do
+      read -rp "How many days back? [7] " RESCAN
+      RESCAN="${RESCAN:-7}"
+      valid_days "$RESCAN" && [ "$RESCAN" -gt 0 ] && break
+      echo "Enter a number of days from 1 to 104"
+    done
+  fi
+fi
+[ -z "$RESCAN" ] || valid_days "$RESCAN" || die "--rescan takes a number of days from 1 to 104"
 
 missing=()
 for cmd in curl tar xz sha256sum ss; do command -v "$cmd" >/dev/null || missing+=("$cmd"); done
@@ -151,6 +174,13 @@ elif [ -n "$API_KEY" ]; then
 fi
 chown root:game-deals "$ENV_FILE"
 chmod 640 "$ENV_FILE"
+
+# The service picks this up on its next sync and removes it once the rescan succeeds.
+if [ -n "$RESCAN" ] && [ "$RESCAN" -gt 0 ]; then
+  echo "$RESCAN" >"$DATA/rescan-days"
+  chown game-deals:game-deals "$DATA/rescan-days"
+  info "The service will rescan the last $RESCAN days of deals after it starts (progress: journalctl -u game-deals -f)"
+fi
 
 install -m 644 "$SOURCE/deploy/game-deals.service" "$UNIT"
 systemctl daemon-reload

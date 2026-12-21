@@ -90,6 +90,7 @@ export function createItadSource(config: Config['itad'], http?: PacedFetch): Dea
   return {
     name: 'itad',
     peakLabel: 'All-time peak players',
+    credits: [{ name: 'IsThereAnyDeal', url: 'https://isthereanydeal.com' }],
 
     async fetchDeals(hours) {
       const filter: Record<string, unknown> = { added: hours };

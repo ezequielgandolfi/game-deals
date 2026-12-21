@@ -1,6 +1,7 @@
 import type { Ranking } from './config.ts';
 import type { DealRow, SyncRun } from './db.ts';
 import type { Converter } from './rates.ts';
+import type { Credit } from './sources/types.ts';
 
 export interface PageModel {
   page: 'deals' | 'waitlist';
@@ -14,6 +15,7 @@ export interface PageModel {
   lastSync: SyncRun | null;
   convert: Converter;
   peakLabel: string;
+  credits: Credit[];
 }
 
 const esc = (value: unknown) =>
@@ -68,6 +70,16 @@ function gameUrl(r: DealRow) {
   return r.url;
 }
 
+function kindTag(r: DealRow) {
+  if (!r.kind || r.kind === 'game') return '';
+  const label = r.kind === 'dlc' ? 'DLC' : r.kind[0]!.toUpperCase() + r.kind.slice(1);
+  if (!r.base_appid) return `<span class="tag tag-kind">${esc(label)}</span>`;
+  const base = `<a href="https://store.steampowered.com/app/${r.base_appid}/" target="_blank" rel="noopener">${esc(
+    r.base_title ?? 'base game',
+  )}</a>`;
+  return `<span class="tag tag-kind">${esc(label)} of ${base}</span>`;
+}
+
 function row(r: DealRow, m: PageModel): string {
   const atLow = r.history_low != null && r.history_low_currency === r.currency && r.price <= r.history_low;
   const flag = r.flag ? FLAGS[r.flag as keyof typeof FLAGS] : atLow ? FLAGS.H : null;
@@ -82,7 +94,9 @@ function row(r: DealRow, m: PageModel): string {
         MC ${r.metacritic ?? '–'}</span>
       <span class="stat ${pending ? 'muted' : scoreClass(r.peak_players, m.ranking.minPeakPlayers)}"
         title="${esc(m.peakLabel)}">
-        ${pending ? 'loading' : r.peak_players != null ? count(r.peak_players) : '–'} peak</span>`;
+        ${pending ? 'loading' : r.peak_players != null ? count(r.peak_players) : '–'} peak${
+          r.peak_players != null && r.peak_at ? ` · ${esc(monthYear(r.peak_at))}` : ''
+        }</span>`;
   const low =
     r.history_low != null && r.history_low_currency
       ? `<span class="low">lowest ${price(m, r.history_low, r.history_low_currency, 'low-price')}${
@@ -97,6 +111,7 @@ function row(r: DealRow, m: PageModel): string {
       <a class="title" href="${esc(gameUrl(r))}" target="_blank" rel="noopener">${esc(r.title)}</a>
       <div class="meta">
         ${year ? `<span>${esc(year)}</span>` : ''}
+        ${kindTag(r)}
         ${r.early_access ? '<span class="tag">Early access</span>' : ''}
         ${flag ? `<span class="tag ${flag[1]}">${flag[0]}</span>` : ''}
       </div>
@@ -147,7 +162,7 @@ export function renderPage(m: PageModel): string {
   const r = m.ranking;
   const rule = `${r.minSteamReviews}+ Steam reviews, ${r.minSteamScore}%+ Steam score, Metascore ${r.minMetacritic}+${
     r.requireMetacritic ? '' : ' when it has one'
-  }${r.minPeakPlayers ? `, ${r.minPeakPlayers}+ peak players` : ''}`;
+  }${r.minPeakPlayers ? `, ${r.minPeakPlayers}+ peak players` : ''}, no DLC`;
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -188,7 +203,9 @@ export function renderPage(m: PageModel): string {
       : ''
   }
 </main>
-<footer>Prices from ${m.peakLabel.includes('SteamSpy') ? '<a href="https://www.cheapshark.com">CheapShark</a>, players from <a href="https://steamspy.com">SteamSpy</a>' : '<a href="https://isthereanydeal.com">IsThereAnyDeal</a>'}. Converted prices (≈) use ECB rates.</footer>
+<footer>Data from ${[...m.credits, { name: 'Steam', url: 'https://store.steampowered.com' }]
+  .map((c) => `<a href="${esc(c.url)}">${esc(c.name)}</a>`)
+  .join(', ')}. Converted prices (≈) use ECB rates from <a href="https://frankfurter.dev">Frankfurter</a>.</footer>
 <script>${SCRIPT}</script>
 </body>
 </html>`;
@@ -254,6 +271,8 @@ main { max-width: 1100px; margin: 0 auto; padding: 16px 24px 48px; }
 .title:hover { color: var(--accent); }
 .meta, .stats { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; color: var(--muted); font-size: 12px; }
 .tag { padding: 0 6px; border-radius: 4px; border: 1px solid var(--line); }
+.tag-kind { color: var(--warn); border-color: var(--warn); }
+.tag-kind a { color: inherit; }
 .flag-new { color: var(--good); border-color: var(--good); }
 .flag-low { color: var(--accent); border-color: var(--accent); }
 .flag-store { color: var(--warn); border-color: var(--warn); }

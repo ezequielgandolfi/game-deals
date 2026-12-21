@@ -7,9 +7,10 @@
     "userAgent": "game-deals/0.1",
     "steamworksOnly": true,
     "storeIds": [],
-    "steamspy": true,
+    "players": "steamcharts",
     "requestsPerMinute": 20
   },
+  "steam": { "requestsPerMinute": 40 },
   "itad": {
     "apiKey": "",
     "country": "CA",

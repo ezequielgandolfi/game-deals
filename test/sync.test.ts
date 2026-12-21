@@ -5,7 +5,9 @@ import { Store } from '../src/db.ts';
 import { converter } from '../src/rates.ts';
 import { createCheapSharkSource, type CheapSharkDeal } from '../src/sources/cheapshark.ts';
 import type { PacedFetch } from '../src/sources/http.ts';
+import { steamCharts, steamSpy } from '../src/sources/players.ts';
 import type { Deal, DealSource, GameStats } from '../src/sources/types.ts';
+import { createSteamLookup, type SteamInfo, type SteamLookup } from '../src/steam.ts';
 import { lookbackHours, syncOnce } from '../src/sync.ts';
 
 const config: Config = structuredClone(defaults);
@@ -38,6 +40,7 @@ function fakeSource(deals: Deal[], stats: Record<string, GameStats> = {}) {
   const source: DealSource = {
     name: 'cheapshark',
     peakLabel: 'peak',
+    credits: [],
     async fetchDeals(hours) {
       calls.hours.push(hours);
       return deals;
@@ -50,6 +53,17 @@ function fakeSource(deals: Deal[], stats: Record<string, GameStats> = {}) {
     },
   };
   return { source, calls };
+}
+
+function fakeSteam(kinds: Record<string, Partial<SteamInfo>> = {}, checked: string[] = []): SteamLookup {
+  return {
+    async *identify(games) {
+      for (const g of games) {
+        checked.push(g.gameId);
+        yield { gameId: g.gameId, appid: g.appid, kind: 'game', baseAppid: null, baseTitle: null, ...kinds[g.gameId] };
+      }
+    },
+  };
 }
 
 const list = (store: Store, options: Partial<Parameters<Store['listDeals']>[0]> = {}) =>
@@ -72,6 +86,7 @@ test('sync stores deals and stats, and good ranked keeps only well known games',
       deal('cs:2', 'Few Reviews', '2026-12-21T09:00:00.000Z', { steamScore: 98, steamReviews: 40, metacritic: null }),
       deal('cs:3', 'Bad Metascore', '2026-12-21T08:00:00.000Z', { steamScore: 80, steamReviews: 5_000, metacritic: 55 }),
       deal('cs:4', 'No Metascore', '2026-12-21T07:00:00.000Z', { steamScore: 85, steamReviews: 3_000, metacritic: null }),
+      deal('cs:5', 'Loved DLC', '2026-12-21T06:00:00.000Z', { steamScore: 95, steamReviews: 9_000, metacritic: null }, 99),
     ],
     {
       'cs:1': { gameId: 'cs:1', peakPlayers: 40_000, historyLow: { price: 4, currency: 'USD', at: '2025-03-01T00:00:00Z' } },
@@ -79,11 +94,11 @@ test('sync stores deals and stats, and good ranked keeps only well known games',
     },
   );
 
-  await syncOnce(config, store, source);
+  await syncOnce(config, store, source, fakeSteam({ 'cs:5': { kind: 'dlc', baseAppid: 98, baseTitle: 'Base Game' } }));
 
   assert.deepEqual(calls.hours, [168]);
-  assert.equal(calls.stats.length, 4);
-  assert.deepEqual(list(store), ['Known Good', 'Few Reviews', 'Bad Metascore', 'No Metascore']);
+  assert.equal(calls.stats.length, 5);
+  assert.deepEqual(list(store), ['Known Good', 'Few Reviews', 'Bad Metascore', 'No Metascore', 'Loved DLC']);
   assert.deepEqual(list(store, { goodOnly: true }), ['Known Good', 'No Metascore']);
   assert.deepEqual(list(store, { goodOnly: true, ranking: { ...config.ranking, requireMetacritic: true } }), ['Known Good']);
   assert.deepEqual(list(store, { goodOnly: true, ranking: { ...config.ranking, minPeakPlayers: 1_000 } }), ['Known Good']);
@@ -102,18 +117,55 @@ test('sync stores deals and stats, and good ranked keeps only well known games',
 test('a later sync asks only for recent deals and skips games whose stats are fresh', async () => {
   const store = new Store(':memory:');
   const reviews = { steamScore: 92, steamReviews: 50_000, metacritic: 88 };
-  await syncOnce(config, store, fakeSource([deal('cs:1', 'Known Good', '2026-12-21T10:00:00.000Z', reviews)]).source);
+  const steam = fakeSteam();
+  await syncOnce(config, store, fakeSource([deal('cs:1', 'Known Good', '2026-12-21T10:00:00.000Z', reviews)]).source, steam);
 
   const newer = deal('cs:1', 'Known Good', '2026-12-21T11:00:00.000Z', reviews);
   newer.price = 3;
   const second = fakeSource([newer]);
-  await syncOnce(config, store, second.source);
+  await syncOnce(config, store, second.source, steam);
 
   assert.ok(second.calls.hours[0]! <= 2);
   assert.equal(second.calls.stats.length, 0);
   const rows = store.listDeals({ ranking: config.ranking, goodOnly: false, showHidden: false, waitlistOnly: false, limit: 50, offset: 0 }).rows;
   assert.equal(rows.length, 1);
   assert.equal(rows[0]!.price, 3);
+});
+
+test('Steam is only asked about games with a deal in the sync, and once per game', async () => {
+  const store = new Store(':memory:');
+  const reviews = { steamScore: 92, steamReviews: 50_000, metacritic: 88 };
+  store.saveDeal(deal('cs:1', 'Old Game', '2026-12-01T10:00:00.000Z', reviews));
+  store.saveDeal(deal('cs:2', 'Old Game Back On Sale', '2026-12-01T10:00:00.000Z', reviews));
+
+  const checked: string[] = [];
+  const steam = fakeSteam({ 'cs:2': { kind: 'dlc' } }, checked);
+  const sale = (price: number) => {
+    const d = deal('cs:2', 'Old Game Back On Sale', '2026-12-21T10:00:00.000Z', reviews);
+    d.price = price;
+    return d;
+  };
+  await syncOnce(config, store, fakeSource([sale(4)]).source, steam);
+  await syncOnce(config, store, fakeSource([sale(3)]).source, steam);
+
+  assert.deepEqual(checked, ['cs:2']);
+  assert.deepEqual(list(store, { goodOnly: true }), ['Old Game']);
+});
+
+test('a rescan refetches the given days and refreshes every game in them, fresh or not', async () => {
+  const store = new Store(':memory:');
+  const reviews = { steamScore: 92, steamReviews: 50_000, metacritic: 88 };
+  const checked: string[] = [];
+  const steam = fakeSteam({}, checked);
+  const deals = [deal('cs:1', 'Known Good', '2026-12-21T10:00:00.000Z', reviews)];
+  await syncOnce(config, store, fakeSource(deals).source, steam);
+
+  const rescan = fakeSource(deals);
+  assert.equal(await syncOnce(config, store, rescan.source, steam, { rescanDays: 30 }), true);
+
+  assert.deepEqual(rescan.calls.hours, [720]);
+  assert.deepEqual(rescan.calls.stats, ['cs:1']);
+  assert.deepEqual(checked, ['cs:1', 'cs:1']);
 });
 
 test('hidden and waitlisted flags follow the Steam app to a game from another source', () => {
@@ -180,7 +232,7 @@ test('CheapShark deals are paged, mapped and linked through CheapShark', async (
     const page = Number(new URL(url).searchParams.get('pageNumber'));
     return { body: pages[page] ?? [], headers: { 'x-total-page-count': '2' } };
   });
-  const source = createCheapSharkSource(defaults.cheapshark, { cheapshark: cs.http, steamspy: fakeFetch(() => null).http });
+  const source = createCheapSharkSource(defaults.cheapshark, { cheapshark: cs.http, players: null });
 
   const deals = await source.fetchDeals(5);
 
@@ -214,21 +266,86 @@ test('CheapShark deals are paged, mapped and linked through CheapShark', async (
   assert.equal(deals[0]!.appid, null);
 });
 
-test('CheapShark stats bring the historical low and SteamSpy peak players', async () => {
+test('CheapShark stats bring the historical low and the all-time peak from SteamCharts', async () => {
   const cs = fakeFetch(() => ({
     body: { '7': { cheapestPriceEver: { price: '3.99', date: 1543028665 } }, '8': { cheapestPriceEver: null } },
   }));
-  const spy = fakeFetch((url) => ({ body: { appid: Number(new URL(url).searchParams.get('appid')), ccu: 151 } }));
-  const source = createCheapSharkSource(defaults.cheapshark, { cheapshark: cs.http, steamspy: spy.http });
+  const charts = fakeFetch(() => ({ body: [[1517443200000, 3], [1543622400000, 4013], [1546300800000, null], [1797889664000, 38]] }));
+  const source = createCheapSharkSource(defaults.cheapshark, { cheapshark: cs.http, players: steamCharts(charts.http) });
 
   const stats: GameStats[] = [];
   for await (const s of source.loadStats([{ gameId: 'cs:7', appid: 21130 }, { gameId: 'cs:8', appid: null }])) stats.push(s);
 
   assert.equal(cs.urls.length, 1);
   assert.match(cs.urls[0]!, /games\?ids=7,8$/);
-  assert.equal(spy.urls.length, 1);
+  assert.deepEqual(charts.urls, ['https://steamcharts.com/app/21130/chart-data.json']);
   assert.deepEqual(stats, [
-    { gameId: 'cs:7', historyLow: { price: 3.99, currency: 'USD', at: new Date(1543028665 * 1000).toISOString() }, peakPlayers: 151 },
+    {
+      gameId: 'cs:7',
+      historyLow: { price: 3.99, currency: 'USD', at: new Date(1543028665 * 1000).toISOString() },
+      peakPlayers: 4013,
+      peakAt: '2018-12-01T00:00:00.000Z',
+    },
     { gameId: 'cs:8', historyLow: null },
   ]);
+});
+
+test('SteamSpy peak players are yesterday\'s peak, and only for the app asked about', async () => {
+  const spy = fakeFetch((url) => ({ body: { appid: Number(new URL(url).searchParams.get('appid')) % 1000, ccu: 151 } }));
+  assert.deepEqual(await steamSpy(spy.http).peak(21), { players: 151, at: null });
+  assert.deepEqual(await steamSpy(spy.http).peak(21130), { players: null, at: null });
+});
+
+test('Steam marks DLCs with their base game, finding the app by exact title when the deal has none', async () => {
+  const searches: string[] = [];
+  const steam = fakeFetch((url) => {
+    const u = new URL(url);
+    if (u.pathname.endsWith('/storesearch/')) {
+      const term = u.searchParams.get('term')!;
+      searches.push(term);
+      const items = [
+        { type: 'app', id: 1088000, name: 'Mutant Year Zero: Seed of Evil' },
+        { type: 'app', id: 2008610, name: 'Guild Wars 2® End of Dragons™ Expansion' },
+        { type: 'app', id: 2311920, name: 'Crusader Kings III: Tours & Tournaments' },
+      ];
+      return { body: { items } };
+    }
+    const ids = (JSON.parse(u.searchParams.get('input_json')!).ids as { appid: number }[]).map((i) => i.appid);
+    const known: Record<number, object> = {
+      760060: { success: 1, type: 0, name: 'Mutant Year Zero: Road to Eden' },
+      1088000: { success: 1, type: 4, name: 'Mutant Year Zero: Seed of Evil', related_items: { parent_appid: 760060 } },
+      2008610: { success: 1, type: 4, name: 'Guild Wars 2® End of Dragons® Expansion', related_items: { parent_appid: 1284210 } },
+      1284210: { success: 1, type: 0, name: 'Guild Wars 2' },
+      2311920: { success: 1, type: 4, name: 'Crusader Kings III: Tours & Tournaments', related_items: { parent_appid: 1158310 } },
+      1158310: { success: 1, type: 0, name: 'Crusader Kings III' },
+    };
+    return { body: { response: { store_items: ids.map((id) => ({ id, success: 15, ...known[id] })) } } };
+  });
+  const lookup = createSteamLookup({ requestsPerMinute: 60 }, steam.http);
+
+  const infos: SteamInfo[] = [];
+  for await (const info of lookup.identify([
+    { gameId: 'cs:1', title: 'Mutant Year Zero: Road to Eden', appid: 760060 },
+    { gameId: 'cs:2', title: 'Mutant Year Zero: Seed of Evil', appid: null },
+    { gameId: 'cs:3', title: 'Guild Wars 2: End of Dragons Expansion', appid: null },
+    { gameId: 'cs:4', title: 'Mutant Year Zero: Road to Eden - Deluxe Edition', appid: null },
+    { gameId: 'cs:6', title: 'Crusader Kings III: Tours and Tournaments', appid: null },
+    { gameId: 'cs:5', title: 'Some Bundle', appid: 1898 },
+  ])) {
+    infos.push(info);
+  }
+
+  assert.equal(searches.length, 4);
+  assert.ok(searches.includes('crusader kings iii tours and tournaments'));
+  assert.deepEqual(
+    infos.sort((a, b) => a.gameId.localeCompare(b.gameId)),
+    [
+      { gameId: 'cs:1', appid: 760060, kind: 'game', baseAppid: null, baseTitle: null },
+      { gameId: 'cs:2', appid: 1088000, kind: 'dlc', baseAppid: 760060, baseTitle: 'Mutant Year Zero: Road to Eden' },
+      { gameId: 'cs:3', appid: 2008610, kind: 'dlc', baseAppid: 1284210, baseTitle: 'Guild Wars 2' },
+      { gameId: 'cs:4', appid: null, kind: null, baseAppid: null, baseTitle: null },
+      { gameId: 'cs:5', appid: 1898, kind: null, baseAppid: null, baseTitle: null },
+      { gameId: 'cs:6', appid: 2311920, kind: 'dlc', baseAppid: 1158310, baseTitle: 'Crusader Kings III' },
+    ],
+  );
 });

@@ -37,6 +37,7 @@ export interface GameStats {
   steamReviews?: number | null;
   metacritic?: number | null;
   peakPlayers?: number | null;
+  peakAt?: string | null;
   historyLow?: HistoryLow | null;
 }
 
@@ -45,10 +46,17 @@ export interface StatsRequest {
   appid: number | null;
 }
 
+export interface Credit {
+  name: string;
+  url: string;
+}
+
 export interface DealSource {
   name: 'itad' | 'cheapshark';
   // What the peak players number means for this source, shown in the pages.
   peakLabel: string;
+  // Sites the data comes from, credited in the pages.
+  credits: Credit[];
   fetchDeals(hours: number): Promise<Deal[]>;
   loadStats(games: StatsRequest[]): AsyncIterable<GameStats>;
 }

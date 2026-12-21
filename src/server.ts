@@ -46,6 +46,7 @@ export function createApp(config: Config, store: Store, source: DealSource) {
             lastSync: store.lastSync(),
             convert: converter(store, config.display.currency),
             peakLabel: source.peakLabel,
+            credits: source.credits,
           }),
         );
       }

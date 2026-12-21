@@ -1,5 +1,6 @@
 import type { Config } from '../config.ts';
 import { pacedFetch, type PacedFetch } from './http.ts';
+import { createPlayerSource, type PlayerSource } from './players.ts';
 import type { Deal, DealSource, GameStats, StatsRequest } from './types.ts';
 
 const BASE_URL = 'https://www.cheapshark.com/api/1.0';
@@ -32,11 +33,6 @@ interface CheapSharkGame {
 interface CheapSharkStore {
   storeID: string;
   storeName: string;
-}
-
-interface SteamSpyApp {
-  appid: number;
-  ccu?: number;
 }
 
 const positive = (value: string | number | null | undefined) => {
@@ -75,12 +71,11 @@ export function toDeal(d: CheapSharkDeal, stores: Map<string, string>): Deal {
 
 export function createCheapSharkSource(
   config: Config['cheapshark'],
-  http?: { cheapshark: PacedFetch; steamspy: PacedFetch },
+  deps?: { cheapshark: PacedFetch; players: PlayerSource | null },
 ): DealSource {
   const headers = { 'User-Agent': config.userAgent };
-  const api = http?.cheapshark ?? pacedFetch('cheapshark', config.requestsPerMinute, headers);
-  // SteamSpy allows one request per second.
-  const steamspy = http?.steamspy ?? pacedFetch('steamspy', 60, headers);
+  const api = deps?.cheapshark ?? pacedFetch('cheapshark', config.requestsPerMinute, headers);
+  const players = deps ? deps.players : createPlayerSource(config.players, config.userAgent);
   let stores: Map<string, string> | null = null;
 
   async function storeNames() {
@@ -93,7 +88,8 @@ export function createCheapSharkSource(
 
   return {
     name: 'cheapshark',
-    peakLabel: "Yesterday's peak players (SteamSpy)",
+    peakLabel: players?.label ?? 'Peak players',
+    credits: [{ name: 'CheapShark', url: 'https://www.cheapshark.com' }, ...(players ? [players.credit] : [])],
 
     async fetchDeals(hours) {
       const names = await storeNames();
@@ -128,10 +124,10 @@ export function createCheapSharkSource(
             gameId,
             historyLow: low ? { price: Number(low.price), currency: 'USD', at: new Date(low.date * 1000).toISOString() } : null,
           };
-          if (config.steamspy && appid) {
-            const app = (await steamspy.json<SteamSpyApp>(`https://steamspy.com/api.php?request=appdetails&appid=${appid}`))
-              ?.body;
-            stats.peakPlayers = app?.appid === appid ? (app.ccu ?? null) : null;
+          if (players && appid) {
+            const peak = await players.peak(appid);
+            stats.peakPlayers = peak.players;
+            stats.peakAt = peak.at;
           }
           yield stats;
         }
