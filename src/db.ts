@@ -12,6 +12,7 @@ const ADDED_COLUMNS: Record<string, string> = {
   base_title: 'TEXT',
   steam_checked_at: 'TEXT',
   peak_at: 'TEXT',
+  header: 'TEXT',
 };
 
 const SCHEMA = `
@@ -36,6 +37,7 @@ CREATE TABLE IF NOT EXISTS games (
   base_appid INTEGER,
   base_title TEXT,
   steam_checked_at TEXT,
+  header TEXT,
   hidden_at TEXT,
   waitlisted_at TEXT,
   first_seen_at TEXT NOT NULL
@@ -98,6 +100,7 @@ export interface DealRow {
   kind: string | null;
   base_appid: number | null;
   base_title: string | null;
+  header: string | null;
   hidden_at: string | null;
   waitlisted_at: string | null;
   shop_name: string;
@@ -181,10 +184,12 @@ export class Store {
            image = COALESCE(excluded.image, games.image)`,
       )
       .run(deal.gameId, deal.slug, deal.title, deal.image, iso(now));
+    const { appid } = this.db.prepare('SELECT appid FROM games WHERE id = ?').get(deal.gameId) as { appid: number | null };
     this.saveStats(
       {
         gameId: deal.gameId,
-        ...(deal.appid ? { appid: deal.appid } : {}),
+        // The Steam check may have corrected the app, so a deal only sets the first one.
+        ...(deal.appid && !appid ? { appid: deal.appid } : {}),
         ...(deal.reviews ?? {}),
         ...(deal.releaseDate !== undefined ? { releaseDate: deal.releaseDate } : {}),
         ...(deal.historyLow ? { historyLow: deal.historyLow } : {}),
@@ -250,7 +255,6 @@ export class Store {
       .run(appid, appid, gameId);
   }
 
-  // Games never loaded, plus games in this sync's deals whose stats are stale (all of them when `refresh` is set).
   // A game with its latest deal, and the lowest prices this service recorded over recent windows.
   gameDetails(id: string, now = new Date()) {
     const row = this.db
@@ -275,6 +279,7 @@ export class Store {
     return { row, lows, trackedSince: since };
   }
 
+  // Games never loaded, plus games in this sync's deals whose stats are stale (all of them when `refresh` is set).
   gamesNeedingStats(touchedIds: string[], maxAgeDays: number, refresh = false, now = new Date()) {
     const staleBefore = iso(new Date(now.getTime() - maxAgeDays * 86_400_000));
     const missing = this.db.prepare('SELECT id, appid FROM games WHERE stats_updated_at IS NULL').all() as {
@@ -292,27 +297,37 @@ export class Store {
     return result;
   }
 
-  // Only games with a deal in this sync: never checked, or unknown to Steam last time and worth another try
+  // Only games with a deal in this sync: never checked, checked before covers were saved, or unknown to Steam last
+  // time and worth another try
   // (all of them when `recheck` is set). Games with a Steam app come first, since they're looked up in batches.
   gamesNeedingSteamInfo(touchedIds: string[], retryUnknownAfterDays: number, recheck = false, now = new Date()) {
     const retryBefore = iso(new Date(now.getTime() - retryUnknownAfterDays * 86_400_000));
     const query = this.db.prepare(
-      `SELECT id AS gameId, title, appid FROM games
-       WHERE id = ? AND (? OR steam_checked_at IS NULL OR (kind IS NULL AND steam_checked_at < ?))`,
+      `SELECT id AS gameId, title, appid, image, steam_reviews AS reviews FROM games
+       WHERE id = ? AND (? OR steam_checked_at IS NULL OR (kind IS NOT NULL AND header IS NULL) OR (kind IS NULL AND steam_checked_at < ?))`,
     );
     const games = [...new Set(touchedIds)]
-      .map((id) => query.get(id, Number(recheck), retryBefore) as unknown as SteamRequest | undefined)
-      .filter((g) => g !== undefined);
+      .map((id) => query.get(id, Number(recheck), retryBefore) as (SteamRequest & { image: string | null }) | undefined)
+      .filter((g) => g !== undefined)
+      .map(({ image, ...game }): SteamRequest => {
+        const pictured = Number(image?.match(/steam\/apps\/(\d+)\//)?.[1]) || null;
+        return { ...game, imageAppid: pictured === game.appid ? null : pictured };
+      });
     return games.sort((a, b) => Number(a.appid == null) - Number(b.appid == null));
   }
 
   saveSteamInfo(info: SteamInfo, now = new Date()) {
+    // A corrected app invalidates the peak loaded for the wrong one.
+    this.db
+      .prepare('UPDATE games SET peak_players = NULL, peak_at = NULL, stats_updated_at = NULL WHERE id = ? AND appid <> ?')
+      .run(info.gameId, info.appid);
     this.db
       .prepare(
-        `UPDATE games SET appid = COALESCE(appid, ?), kind = ?, base_appid = ?, base_title = ?, steam_checked_at = ?
+        `UPDATE games SET appid = COALESCE(?, appid), kind = ?, base_appid = ?, base_title = ?,
+           header = COALESCE(?, header), steam_checked_at = ?
          WHERE id = ?`,
       )
-      .run(info.appid, info.kind, info.baseAppid, info.baseTitle, iso(now), info.gameId);
+      .run(info.appid, info.kind, info.baseAppid, info.baseTitle, info.header, iso(now), info.gameId);
     if (info.appid) this.inheritFlags(info.gameId, info.appid);
   }
 

@@ -4,7 +4,7 @@ import type { Store } from './db.ts';
 import { converter } from './rates.ts';
 import type { DealSource } from './sources/types.ts';
 import { recentLogs, syncProgress } from './status.ts';
-import { renderDetails, renderLogs, renderPage, renderSyncProgress } from './views.ts';
+import { renderDetails, renderLogs, renderPage, renderRows, renderSyncProgress } from './views.ts';
 
 const PAGE_SIZE = 50;
 const ACTION = /^\/games\/((?:cs|itad):[0-9a-f-]+)\/(hide|unhide|waitlist|unwaitlist)$/;
@@ -36,7 +36,7 @@ export function createApp(config: Config, store: Store, source: DealSource) {
 
       if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/waitlist')) {
         const waitlist = url.pathname === '/waitlist';
-        const pageNumber = Math.max(Number(url.searchParams.get('page')) || 1, 1);
+        const offset = Math.max(Math.floor(Number(url.searchParams.get('offset'))) || 0, 0);
         const goodOnly = !waitlist && url.searchParams.get('good') !== '0';
         const showHidden = waitlist || url.searchParams.get('hidden') === '1';
         const { rows, total } = store.listDeals({
@@ -45,26 +45,27 @@ export function createApp(config: Config, store: Store, source: DealSource) {
           showHidden,
           waitlistOnly: waitlist,
           limit: PAGE_SIZE,
-          offset: (pageNumber - 1) * PAGE_SIZE,
+          offset,
         });
-        return send(
-          res,
-          200,
-          renderPage({
-            page: waitlist ? 'waitlist' : 'deals',
-            rows,
-            total,
-            pageNumber,
-            pageSize: PAGE_SIZE,
-            goodOnly,
-            showHidden,
-            ranking: config.ranking,
-            lastSync: store.lastSync(),
-            convert: converter(store, config.display.currency),
-            peakLabel: source.peakLabel,
-            credits: source.credits,
-          }),
-        );
+        const model = {
+          page: waitlist ? ('waitlist' as const) : ('deals' as const),
+          rows,
+          total,
+          hasMore: offset + rows.length < total,
+          goodOnly,
+          showHidden,
+          ranking: config.ranking,
+          lastSync: store.lastSync(),
+          convert: converter(store, config.display.currency),
+          peakLabel: source.peakLabel,
+          credits: source.credits,
+        };
+        // The infinite scroller asks for just the next rows.
+        if (url.searchParams.get('rows') === '1') {
+          res.setHeader('X-Has-More', model.hasMore ? '1' : '0');
+          return send(res, 200, renderRows(model));
+        }
+        return send(res, 200, renderPage(model));
       }
 
       const details = req.method === 'GET' ? DETAILS.exec(decodeURIComponent(url.pathname)) : null;

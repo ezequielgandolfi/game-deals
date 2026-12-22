@@ -61,7 +61,7 @@ function fakeSteam(kinds: Record<string, Partial<SteamInfo>> = {}, checked: stri
     async *identify(games) {
       for (const g of games) {
         checked.push(g.gameId);
-        yield { gameId: g.gameId, appid: g.appid, kind: 'game', baseAppid: null, baseTitle: null, ...kinds[g.gameId] };
+        yield { gameId: g.gameId, appid: g.appid, kind: 'game', baseAppid: null, baseTitle: null, header: 'header.jpg', ...kinds[g.gameId] };
       }
     },
   };
@@ -313,7 +313,12 @@ test('Steam marks DLCs with their base game, finding the app by exact title when
     }
     const ids = (JSON.parse(u.searchParams.get('input_json')!).ids as { appid: number }[]).map((i) => i.appid);
     const known: Record<number, object> = {
-      760060: { success: 1, type: 0, name: 'Mutant Year Zero: Road to Eden' },
+      760060: {
+        success: 1,
+        type: 0,
+        name: 'Mutant Year Zero: Road to Eden',
+        assets: { asset_url_format: 'steam/apps/760060/${FILENAME}?t=1', header: 'abc/header.jpg' },
+      },
       1088000: { success: 1, type: 4, name: 'Mutant Year Zero: Seed of Evil', related_items: { parent_appid: 760060 } },
       2008610: { success: 1, type: 4, name: 'Guild Wars 2® End of Dragons® Expansion', related_items: { parent_appid: 1284210 } },
       1284210: { success: 1, type: 0, name: 'Guild Wars 2' },
@@ -341,12 +346,19 @@ test('Steam marks DLCs with their base game, finding the app by exact title when
   assert.deepEqual(
     infos.sort((a, b) => a.gameId.localeCompare(b.gameId)),
     [
-      { gameId: 'cs:1', appid: 760060, kind: 'game', baseAppid: null, baseTitle: null },
-      { gameId: 'cs:2', appid: 1088000, kind: 'dlc', baseAppid: 760060, baseTitle: 'Mutant Year Zero: Road to Eden' },
-      { gameId: 'cs:3', appid: 2008610, kind: 'dlc', baseAppid: 1284210, baseTitle: 'Guild Wars 2' },
-      { gameId: 'cs:4', appid: null, kind: null, baseAppid: null, baseTitle: null },
-      { gameId: 'cs:5', appid: 1898, kind: null, baseAppid: null, baseTitle: null },
-      { gameId: 'cs:6', appid: 2311920, kind: 'dlc', baseAppid: 1158310, baseTitle: 'Crusader Kings III' },
+      {
+        gameId: 'cs:1',
+        appid: 760060,
+        kind: 'game',
+        baseAppid: null,
+        baseTitle: null,
+        header: 'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/760060/abc/header.jpg?t=1',
+      },
+      { gameId: 'cs:2', appid: 1088000, kind: 'dlc', baseAppid: 760060, baseTitle: 'Mutant Year Zero: Road to Eden', header: null },
+      { gameId: 'cs:3', appid: 2008610, kind: 'dlc', baseAppid: 1284210, baseTitle: 'Guild Wars 2', header: null },
+      { gameId: 'cs:4', appid: null, kind: null, baseAppid: null, baseTitle: null, header: null },
+      { gameId: 'cs:5', appid: 1898, kind: null, baseAppid: null, baseTitle: null, header: null },
+      { gameId: 'cs:6', appid: 2311920, kind: 'dlc', baseAppid: 1158310, baseTitle: 'Crusader Kings III', header: null },
     ],
   );
 });
@@ -408,4 +420,34 @@ test('CheapShark store prices list every store, cheapest first, through its redi
     { shopName: 'Steam', price: 9.99, regular: 19.99, currency: 'USD', cut: 50, url: 'https://www.cheapshark.com/redirect?dealID=a%3D' },
   ]);
   assert.equal(await source.storePrices!('itad:abc'), null);
+});
+
+test('a deal linked to a namesake moves to the app its thumbnail and reviews point to, and stays there', async () => {
+  const store = new Store(':memory:');
+  const image = (appid: number) => `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${appid}/capsule.jpg`;
+  const reviews = (count: number) => ({ steamScore: 95, steamReviews: count, metacritic: null });
+  const at = '2026-12-21T10:00:00.000Z';
+  const deals = [
+    { ...deal('cs:1', 'PEAK', at, reviews(152_425), 3506430), image: image(3527290) },
+    { ...deal('cs:2', 'Jamestown', at, reviews(653), 94200), image: image(377950) },
+  ];
+  const counts: Record<number, number> = { 3506430: 43, 3527290: 321_772, 94200: 653, 377950: 238 };
+  const { http } = fakeFetch((url) => {
+    const { ids } = JSON.parse(new URL(url).searchParams.get('input_json')!) as { ids: { appid: number }[] };
+    const store_items = ids.map(({ appid }) => ({
+      id: appid,
+      success: 1,
+      type: 0,
+      reviews: { summary_filtered: { review_count: counts[appid] } },
+    }));
+    return { body: { response: { store_items } } };
+  });
+  const appids = () => ['cs:1', 'cs:2'].map((id) => store.gameDetails(id)!.row.appid);
+  const steam = createSteamLookup({ requestsPerMinute: 60 }, http);
+
+  await syncOnce(config, store, fakeSource(deals).source, steam);
+  assert.deepEqual(appids(), [3527290, 94200]);
+
+  for (const d of deals) store.saveDeal(d);
+  assert.deepEqual(appids(), [3527290, 94200]);
 });

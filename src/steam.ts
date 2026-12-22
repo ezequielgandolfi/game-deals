@@ -2,7 +2,9 @@ import { pacedFetch, type PacedFetch } from './sources/http.ts';
 
 const SEARCH_URL = 'https://store.steampowered.com/api/storesearch/';
 const ITEMS_URL = 'https://api.steampowered.com/IStoreBrowseService/GetItems/v1/';
-const ITEMS_PER_CALL = 100;
+const ASSETS_URL = 'https://shared.fastly.steamstatic.com/store_item_assets/';
+// Steam takes 100 apps per call, and a game can ask for two.
+const GAMES_PER_CALL = 50;
 
 // Steam's EStoreAppType values; anything not listed is stored as 'other'.
 const KINDS: Record<number, string> = { 0: 'game', 1: 'demo', 2: 'mod', 4: 'dlc', 6: 'software', 11: 'soundtrack', 13: 'tool' };
@@ -11,6 +13,9 @@ export interface SteamRequest {
   gameId: string;
   title: string;
   appid: number | null;
+  // Another app the deal's thumbnail points to, and the deal's review count to tell which one is right.
+  imageAppid?: number | null;
+  reviews?: number | null;
 }
 
 export interface SteamInfo {
@@ -20,6 +25,8 @@ export interface SteamInfo {
   kind: string | null;
   baseAppid: number | null;
   baseTitle: string | null;
+  // Landscape store image.
+  header: string | null;
 }
 
 export interface SteamLookup {
@@ -32,6 +39,28 @@ interface StoreItem {
   name?: string;
   type?: number;
   related_items?: { parent_appid?: number };
+  assets?: { asset_url_format?: string; header?: string };
+  reviews?: { summary_filtered?: { review_count?: number } };
+}
+
+// CheapShark sometimes links a deal to another game with the same name, while its review data belongs to the right
+// one. Compared as a ratio, since the deal's count can lag well behind a popular game's.
+function closestAppid(game: SteamRequest & { appid: number }, found: Map<number, StoreItem>): number {
+  const { appid, imageAppid, reviews } = game;
+  if (!imageAppid || !reviews) return appid;
+  const distance = (id: number) => {
+    const item = found.get(id);
+    if (item?.success !== 1) return null;
+    return Math.abs(Math.log((item.reviews?.summary_filtered?.review_count ?? 0) + 1) - Math.log(reviews + 1));
+  };
+  const linked = distance(appid);
+  const pictured = distance(imageAppid);
+  return linked != null && pictured != null && pictured < linked ? imageAppid : appid;
+}
+
+function headerUrl(item: StoreItem | undefined) {
+  const { asset_url_format: format, header } = item?.assets ?? {};
+  return format && header ? ASSETS_URL + format.replace('${FILENAME}', header) : null;
 }
 
 export const normalizeTitle = (title: string) =>
@@ -51,7 +80,7 @@ export function createSteamLookup(config: { requestsPerMinute: number }, http?: 
     const input = {
       ids: appids.map((appid) => ({ appid })),
       context: { language: 'english', country_code: 'US' },
-      data_request: { include_related_items: true },
+      data_request: { include_related_items: true, include_assets: true, include_reviews: true },
     };
     const res = await steam.json<{ response: { store_items?: StoreItem[] } }>(
       `${ITEMS_URL}?input_json=${encodeURIComponent(JSON.stringify(input))}`,
@@ -69,23 +98,27 @@ export function createSteamLookup(config: { requestsPerMinute: number }, http?: 
   }
 
   async function* describe(games: (SteamRequest & { appid: number })[]): AsyncGenerator<SteamInfo> {
-    for (let i = 0; i < games.length; i += ITEMS_PER_CALL) {
-      const batch = games.slice(i, i + ITEMS_PER_CALL);
-      const found = await items([...new Set(batch.map((g) => g.appid))]);
+    for (let i = 0; i < games.length; i += GAMES_PER_CALL) {
+      const batch = games.slice(i, i + GAMES_PER_CALL);
+      const found = await items([
+        ...new Set(batch.flatMap((g) => (g.imageAppid ? [g.appid, g.imageAppid] : [g.appid]))),
+      ]);
       const parents = [...found.values()]
         .map((item) => item.related_items?.parent_appid)
         .filter((id): id is number => !!id && !found.has(id));
       const parentItems = parents.length ? await items([...new Set(parents)]) : new Map<number, StoreItem>();
       for (const game of batch) {
-        const item = found.get(game.appid);
+        const appid = closestAppid(game, found);
+        const item = found.get(appid);
         const known = item?.success === 1 && item.type !== undefined;
         const baseAppid = known ? (item.related_items?.parent_appid ?? null) : null;
         yield {
           gameId: game.gameId,
-          appid: game.appid,
+          appid,
           kind: known ? (KINDS[item.type!] ?? 'other') : null,
           baseAppid,
           baseTitle: baseAppid ? ((found.get(baseAppid) ?? parentItems.get(baseAppid))?.name ?? null) : null,
+          header: headerUrl(item),
         };
       }
     }
@@ -100,8 +133,8 @@ export function createSteamLookup(config: { requestsPerMinute: number }, http?: 
       for (const game of games.filter((g) => g.appid == null)) {
         const appid = await search(game.title);
         if (appid) resolved.push({ ...game, appid });
-        else yield { gameId: game.gameId, appid: null, kind: null, baseAppid: null, baseTitle: null };
-        if (resolved.length === ITEMS_PER_CALL) yield* describe(resolved.splice(0));
+        else yield { gameId: game.gameId, appid: null, kind: null, baseAppid: null, baseTitle: null, header: null };
+        if (resolved.length === GAMES_PER_CALL) yield* describe(resolved.splice(0));
       }
       yield* describe(resolved);
     },

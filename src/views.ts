@@ -8,8 +8,7 @@ export interface PageModel {
   page: 'deals' | 'waitlist';
   rows: DealRow[];
   total: number;
-  pageNumber: number;
-  pageSize: number;
+  hasMore: boolean;
   goodOnly: boolean;
   showHidden: boolean;
   ranking: Ranking;
@@ -112,6 +111,21 @@ function stats(r: DealRow, m: { ranking: Ranking; peakLabel: string }) {
         }</span>`;
 }
 
+// Newer Steam games keep their images under addresses only the Steam check knows; older ones share a fixed one.
+const landscape = (r: DealRow) =>
+  r.header ??
+  (r.appid ? `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${r.appid}/header.jpg` : null);
+
+// Phones get the landscape image, falling back to the thumbnail when it doesn't load.
+function cover(r: DealRow) {
+  const wide = landscape(r);
+  return `<picture class="cover${wide ? '' : ' cover-fit'}">
+      ${wide ? `<source media="(max-width: 760px)" srcset="${esc(wide)}">` : ''}
+      <img src="${esc(r.image ?? '')}" alt="" loading="lazy"
+        onerror="const s=this.previousElementSibling;s?s.remove():this.parentNode.classList.add('missing')">
+    </picture>`;
+}
+
 function row(r: DealRow, m: PageModel): string {
   const low =
     r.history_low != null && r.history_low_currency
@@ -122,7 +136,7 @@ function row(r: DealRow, m: PageModel): string {
 
   return `
   <li class="deal${r.hidden_at ? ' is-hidden' : ''}" data-id="${esc(r.id)}">
-    <img class="cover" src="${esc(r.image ?? '')}" alt="" loading="lazy" onerror="this.style.visibility='hidden'">
+    ${cover(r)}
     <div class="info">
       <a class="title" href="${esc(gameUrl(r))}" target="_blank" rel="noopener" data-details>${esc(r.title)}</a>
       <div class="meta">${meta(r)}</div>
@@ -167,7 +181,6 @@ const external = (url: string, text: string, className = '') =>
 
 export function renderDetails(m: DetailsModel): string {
   const r = m.row;
-  const cover = r.appid ? `https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/${r.appid}/header.jpg` : r.image;
   const history: [string, string, string][] = [
     ['Now', price(m.convert, r.price, r.currency, 'now'), `${esc(r.shop_name)} · -${r.cut}%`],
   ];
@@ -194,7 +207,7 @@ export function renderDetails(m: DetailsModel): string {
   const cheapest = stores[0]!;
 
   return `
-  <img class="details-cover" src="${esc(cover ?? '')}" alt="" onerror="this.onerror=null;this.src=${esc(JSON.stringify(r.image ?? ''))}">
+  <img class="details-cover" src="${esc(landscape(r) ?? r.image ?? '')}" alt="" onerror="this.onerror=null;this.src=${esc(JSON.stringify(r.image ?? ''))}">
   <div class="details-body">
     <h2>${esc(r.title)}</h2>
     <div class="meta">${meta(r)}</div>
@@ -280,14 +293,15 @@ export function renderLogs(lines: { at: string; level: string; text: string }[])
   </div>`;
 }
 
-function link(m: PageModel, change: Partial<{ good: boolean; hidden: boolean; page: number }>) {
+export const renderRows = (m: PageModel) => m.rows.map((r) => row(r, m)).join('');
+
+function link(m: PageModel, change: Partial<{ good: boolean; hidden: boolean }>, rows = false) {
   const good = change.good ?? m.goodOnly;
   const hidden = change.hidden ?? m.showHidden;
-  const page = change.page ?? 1;
   const params = new URLSearchParams();
   if (!good) params.set('good', '0');
   if (hidden) params.set('hidden', '1');
-  if (page > 1) params.set('page', String(page));
+  if (rows) params.set('rows', '1');
   const query = params.toString();
   return `${m.page === 'waitlist' ? '/waitlist' : '/'}${query ? `?${query}` : ''}`;
 }
@@ -300,7 +314,6 @@ function syncLine(run: SyncRun | null): string {
 }
 
 export function renderPage(m: PageModel): string {
-  const pages = Math.max(Math.ceil(m.total / m.pageSize), 1);
   const r = m.ranking;
   const rule = `${r.minSteamReviews}+ Steam reviews, ${r.minSteamScore}%+ Steam score, Metascore ${r.minMetacritic}+${
     r.requireMetacritic ? '' : ' when it has one'
@@ -345,17 +358,9 @@ export function renderPage(m: PageModel): string {
   </div>
   ${
     m.rows.length
-      ? `<ul class="deals">${m.rows.map((x) => row(x, m)).join('')}</ul>`
+      ? `<ul class="deals">${renderRows(m)}</ul>
+         ${m.hasMore ? `<div class="more" data-more="${esc(link(m, {}, true))}">Loading more…</div>` : ''}`
       : `<p class="empty">${m.page === 'waitlist' ? 'Nothing on the waitlist matches.' : 'No deals match.'}</p>`
-  }
-  ${
-    pages > 1
-      ? `<nav class="pager">
-          ${m.pageNumber > 1 ? `<a href="${link(m, { page: m.pageNumber - 1 })}">← Newer</a>` : '<span></span>'}
-          <span>Page ${m.pageNumber} of ${pages}</span>
-          ${m.pageNumber < pages ? `<a href="${link(m, { page: m.pageNumber + 1 })}">Older →</a>` : '<span></span>'}
-        </nav>`
-      : ''
   }
 </main>
 <footer>Data from ${[...m.credits, { name: 'Steam', url: 'https://store.steampowered.com' }]
@@ -394,6 +399,38 @@ function openModal(url, every) {
   if (!modal.open) modal.showModal();
   load(url);
   if (every) refresh = setInterval(() => load(url), every);
+}
+// The next rows start after the ones shown, so rows removed by hiding or unwaitlisting don't leave a gap.
+const more = document.querySelector('.more');
+const list = document.querySelector('.deals');
+let loadingMore = false;
+async function loadMore() {
+  if (loadingMore || !more.isConnected) return;
+  loadingMore = true;
+  try {
+    const res = await fetch(more.dataset.more + '&offset=' + list.children.length);
+    if (!res.ok) throw new Error(String(res.status));
+    more.textContent = 'Loading more…';
+    const template = document.createElement('template');
+    template.innerHTML = await res.text();
+    const shown = new Set([...list.children].map((li) => li.dataset.id));
+    for (const li of [...template.content.children]) if (!shown.has(li.dataset.id)) list.append(li);
+    if (res.headers.get('X-Has-More') !== '1') return more.remove();
+    loadingMore = false;
+    if (nearEnd()) loadMore();
+  } catch {
+    more.textContent = 'Couldn\\'t load more, retrying…';
+    setTimeout(() => {
+      loadingMore = false;
+      loadMore();
+    }, 5000);
+  }
+}
+const nearEnd = () => more.isConnected && more.getBoundingClientRect().top < innerHeight + 800;
+if (more) {
+  addEventListener('scroll', () => nearEnd() && loadMore(), { passive: true });
+  addEventListener('resize', () => nearEnd() && loadMore());
+  if (nearEnd()) loadMore();
 }
 modal.addEventListener('close', () => {
   if (modal.open) return;
@@ -473,7 +510,9 @@ main { max-width: 1100px; margin: 0 auto; padding: 16px 24px 48px; }
 .deal { display: grid; grid-template-columns: 184px 1fr 210px 104px; gap: 16px; align-items: center;
   padding: 10px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
 .deal.is-hidden { opacity: .45; }
-.cover { width: 184px; height: 69px; object-fit: cover; border-radius: 4px; background: var(--line); }
+.cover { width: 184px; height: 69px; border-radius: 4px; overflow: hidden; background: var(--line); }
+.cover img { display: block; width: 100%; height: 100%; object-fit: cover; }
+.cover.missing { visibility: hidden; }
 .title { font-size: 15px; font-weight: 600; text-decoration: none; }
 .title:hover { color: var(--accent); }
 .meta, .stats { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; color: var(--muted); font-size: 12px; }
@@ -545,10 +584,13 @@ dialog .close { position: sticky; top: 8px; float: right; margin: 8px 8px 0 0; z
 .log-error { color: var(--bad); }
 footer { max-width: 1100px; margin: 0 auto; padding: 0 24px 32px; color: var(--muted); font-size: 12px; }
 .empty { color: var(--muted); padding: 32px 0; text-align: center; }
-.pager { display: flex; justify-content: space-between; margin-top: 16px; color: var(--muted); }
+.more { padding: 24px 0; text-align: center; color: var(--muted); }
 @media (max-width: 760px) {
   .deal { grid-template-columns: 1fr auto; }
-  .cover { display: none; }
+  .cover { grid-column: 1 / -1; width: auto; height: auto; aspect-ratio: 460 / 215; max-height: 240px;
+    margin: -10px -10px 0; border-radius: 7px 7px 0 0; }
+  .cover-fit img { object-fit: contain; }
+  .cover.missing { display: none; }
   .actions { grid-column: 1 / -1; grid-template-columns: 1fr 1fr; }
 }
 `;
