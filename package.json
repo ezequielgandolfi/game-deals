@@ -5,9 +5,9 @@
   "type": "module",
   "engines": { "node": ">=24" },
   "scripts": {
-    "start": "node --disable-warning=ExperimentalWarning src/main.ts",
-    "dev": "node --disable-warning=ExperimentalWarning --watch src/main.ts",
-    "sync": "node --disable-warning=ExperimentalWarning src/main.ts --sync-once",
+    "start": "node --env-file-if-exists=.env --disable-warning=ExperimentalWarning src/main.ts",
+    "dev": "node --env-file-if-exists=.env --disable-warning=ExperimentalWarning --watch src/main.ts",
+    "sync": "node --env-file-if-exists=.env --disable-warning=ExperimentalWarning src/main.ts --sync-once",
     "test": "node --disable-warning=ExperimentalWarning --test test/*.test.ts",
     "typecheck": "tsc --noEmit"
   },

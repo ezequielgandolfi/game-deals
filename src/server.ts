@@ -7,8 +7,10 @@ import { recentLogs, syncProgress } from './status.ts';
 import { renderDetails, renderLogs, renderPage, renderRows, renderSyncProgress } from './views.ts';
 
 const PAGE_SIZE = 50;
-const ACTION = /^\/games\/((?:cs|itad):[0-9a-f-]+)\/(hide|unhide|waitlist|unwaitlist)$/;
-const DETAILS = /^\/games\/((?:cs|itad):[0-9a-f-]+)$/;
+const ACTION = /^\/games\/((?:cs|itad|steam):[0-9a-f-]+)\/(hide|unhide|waitlist|unwaitlist)$/;
+const DETAILS = /^\/games\/((?:cs|itad|steam):[0-9a-f-]+)$/;
+// GG.deals' terms ask for a link on every page with its data.
+const GG_CREDIT = { name: 'GG.deals', url: 'https://gg.deals' };
 const LOG_LINES = 100;
 const STORE_PRICES_TIMEOUT_MS = 8_000;
 
@@ -18,11 +20,11 @@ function send(res: ServerResponse, status: number, body: string, type = 'text/ht
 }
 
 // Live store prices are a nice-to-have in the details: a slow or failing lookup falls back to the stored deal.
-async function storePrices(source: DealSource, id: string) {
+async function storePrices(source: DealSource, id: string, appid: number | null) {
   if (!source.storePrices) return null;
   const timeout = new Promise<null>((done) => setTimeout(done, STORE_PRICES_TIMEOUT_MS, null).unref());
   try {
-    return await Promise.race([source.storePrices(id), timeout]);
+    return await Promise.race([source.storePrices(id, appid), timeout]);
   } catch (err) {
     console.warn(`[http] store prices for ${id} failed: ${err instanceof Error ? err.message : err}`);
     return null;
@@ -39,11 +41,13 @@ export function createApp(config: Config, store: Store, source: DealSource) {
         const offset = Math.max(Math.floor(Number(url.searchParams.get('offset'))) || 0, 0);
         const goodOnly = !waitlist && url.searchParams.get('good') !== '0';
         const showHidden = waitlist || url.searchParams.get('hidden') === '1';
+        const search = (url.searchParams.get('q') ?? '').trim().slice(0, 100);
         const { rows, total } = store.listDeals({
           ranking: config.ranking,
           goodOnly,
           showHidden,
           waitlistOnly: waitlist,
+          search,
           limit: PAGE_SIZE,
           offset,
         });
@@ -54,11 +58,12 @@ export function createApp(config: Config, store: Store, source: DealSource) {
           hasMore: offset + rows.length < total,
           goodOnly,
           showHidden,
+          search,
           ranking: config.ranking,
           lastSync: store.lastSync(),
           convert: converter(store, config.display.currency),
           peakLabel: source.peakLabel,
-          credits: source.credits,
+          credits: store.tracking ? [GG_CREDIT, ...source.credits] : source.credits,
         };
         // The infinite scroller asks for just the next rows.
         if (url.searchParams.get('rows') === '1') {
@@ -77,7 +82,7 @@ export function createApp(config: Config, store: Store, source: DealSource) {
           200,
           renderDetails({
             ...found,
-            stores: await storePrices(source, details[1]!),
+            stores: await storePrices(source, details[1]!, found.row.appid),
             convert: converter(store, config.display.currency),
             ranking: config.ranking,
             peakLabel: source.peakLabel,

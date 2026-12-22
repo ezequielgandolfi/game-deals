@@ -11,6 +11,7 @@
     "requestsPerMinute": 20
   },
   "steam": { "requestsPerMinute": 40 },
+  "ggdeals": { "region": "ca", "lookupsPerHour": 1000 },
   "itad": {
     "apiKey": "",
     "country": "CA",

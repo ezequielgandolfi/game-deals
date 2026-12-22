@@ -1,6 +1,6 @@
 // What the running service is doing, for the sync progress and logs views. Kept in memory: it's about this process.
 
-export const STEPS = ['deals', 'steam', 'stats'] as const;
+export const STEPS = ['deals', 'steam', 'scan', 'prices', 'search', 'stats'] as const;
 export type Step = (typeof STEPS)[number];
 
 export interface StepProgress {
@@ -11,23 +11,22 @@ export interface StepProgress {
 
 export interface SyncProgress {
   running: boolean;
+  // Whether this round checks GG.deals too.
+  tracking: boolean;
   rescanDays: number | null;
   startedAt: string | null;
   steps: Record<Step, StepProgress>;
   nextAt: string | null;
 }
 
-const idle = (): Record<Step, StepProgress> => ({
-  deals: { state: 'pending', done: 0, total: null },
-  steam: { state: 'pending', done: 0, total: null },
-  stats: { state: 'pending', done: 0, total: null },
-});
+const idle = () =>
+  Object.fromEntries(STEPS.map((s) => [s, { state: 'pending', done: 0, total: null }])) as Record<Step, StepProgress>;
 
-const progress: SyncProgress = { running: false, rescanDays: null, startedAt: null, steps: idle(), nextAt: null };
+const progress: SyncProgress = { running: false, tracking: false, rescanDays: null, startedAt: null, steps: idle(), nextAt: null };
 
 export const syncProgress = {
-  start(rescanDays: number | null) {
-    Object.assign(progress, { running: true, rescanDays, startedAt: new Date().toISOString(), steps: idle(), nextAt: null });
+  start(rescanDays: number | null, tracking: boolean) {
+    Object.assign(progress, { running: true, tracking, rescanDays, startedAt: new Date().toISOString(), steps: idle(), nextAt: null });
   },
   step(step: Step, total: number | null) {
     for (const s of STEPS.slice(0, STEPS.indexOf(step))) progress.steps[s].state = 'done';

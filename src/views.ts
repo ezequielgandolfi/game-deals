@@ -1,5 +1,5 @@
 import type { Ranking } from './config.ts';
-import type { DealRow, RecordedLow, SyncRun } from './db.ts';
+import { TRACKED, type DealRow, type RecordedLow, type SyncRun } from './db.ts';
 import type { Converter } from './rates.ts';
 import type { Credit, StorePrice } from './sources/types.ts';
 import { STEPS, type SyncProgress } from './status.ts';
@@ -11,6 +11,7 @@ export interface PageModel {
   hasMore: boolean;
   goodOnly: boolean;
   showHidden: boolean;
+  search: string;
   ranking: Ranking;
   lastSync: SyncRun | null;
   convert: Converter;
@@ -59,7 +60,7 @@ function scoreClass(value: number | null, min: number) {
 
 function price(convert: Converter, amount: number, currency: string, className: string) {
   const shown = convert(amount, currency);
-  const text = `${shown.converted ? '≈ ' : ''}${money(shown.amount, shown.currency)}`;
+  const text = amount === 0 ? 'Free' : `${shown.converted ? '≈ ' : ''}${money(shown.amount, shown.currency)}`;
   const title = shown.converted ? ` title="${esc(money(amount, currency))} converted to ${esc(shown.currency)}"` : '';
   return `<span class="${className}"${title}>${text}</span>`;
 }
@@ -144,13 +145,13 @@ function row(r: DealRow, m: PageModel): string {
     </div>
     <div class="price">
       <a href="${esc(r.url)}" target="_blank" rel="noopener" title="Open the deal at ${esc(r.shop_name)}">
-        <span class="cut">-${r.cut}%</span>
+        ${r.cut > 0 ? `<span class="cut">-${r.cut}%</span>` : ''}
         ${price(m.convert, r.price, r.currency, 'now')}
       </a>
-      ${price(m.convert, r.regular, r.currency, 'was')}
+      ${r.cut > 0 ? price(m.convert, r.regular, r.currency, 'was') : ''}
       <span class="shop">${esc(r.shop_name)}${r.voucher ? ` · code <code>${esc(r.voucher)}</code>` : ''}</span>
       ${low}
-      <span class="when">found ${ago(r.found_at)}${r.expiry ? ` · ${until(r.expiry)}` : ''}</span>
+      <span class="when">found ${ago(r.listed_at ?? r.found_at)}${r.expiry ? ` · ${until(r.expiry)}` : ''}</span>
     </div>
     <div class="actions">
       <form method="post" action="/games/${esc(r.id)}/${r.waitlisted_at ? 'unwaitlist' : 'waitlist'}">
@@ -182,7 +183,7 @@ const external = (url: string, text: string, className = '') =>
 export function renderDetails(m: DetailsModel): string {
   const r = m.row;
   const history: [string, string, string][] = [
-    ['Now', price(m.convert, r.price, r.currency, 'now'), `${esc(r.shop_name)} · -${r.cut}%`],
+    ['Now', price(m.convert, r.price, r.currency, 'now'), `${esc(r.shop_name)}${r.cut > 0 ? ` · -${r.cut}%` : ''}`],
   ];
   if (r.history_low != null && r.history_low_currency) {
     history.push([
@@ -201,9 +202,11 @@ export function renderDetails(m: DetailsModel): string {
     const low = trackedDays > after ? m.lows[days] : null;
     if (low) history.push([`Low, ${label}`, price(m.convert, low.price, low.currency, ''), `${esc(low.shop_name)} · ${esc(day(low.found_at))}`]);
   }
-  const stores = m.stores?.length
-    ? m.stores
-    : [{ shopName: r.shop_name, price: r.price, regular: r.regular, currency: r.currency, cut: r.cut, url: r.url }];
+  const recorded = { shopName: r.shop_name, price: r.price, regular: r.regular, currency: r.currency, cut: r.cut, url: r.url };
+  // A tracked game's own price is the region's real one; the source's are converted, so they only add to it.
+  const tracked = r.id.startsWith(TRACKED);
+  const others = (m.stores ?? []).filter((p) => !tracked || p.shopName !== r.shop_name);
+  const stores = tracked || !others.length ? [recorded, ...others] : others;
   const cheapest = stores[0]!;
 
   return `
@@ -214,7 +217,7 @@ export function renderDetails(m: DetailsModel): string {
     <div class="stats">${stats(r, m)}</div>
     <div class="details-links">
       ${r.appid ? external(`https://store.steampowered.com/app/${r.appid}/`, 'Steam page', 'button') : ''}
-      ${external(cheapest.url, `Cheapest at ${esc(cheapest.shopName)}`, 'button primary')}
+      ${external(cheapest.url, `${cheapest.shopName === 'GG.deals' ? 'See the offer on' : 'Cheapest at'} ${esc(cheapest.shopName)}`, 'button primary')}
     </div>
     <h3>Price history</h3>
     <table class="details-table">
@@ -241,11 +244,14 @@ export function renderDetails(m: DetailsModel): string {
 const STEP_LABELS: Record<(typeof STEPS)[number], [string, string]> = {
   deals: ['Fetching deals', 'pages'],
   steam: ['Checking games on Steam', 'games'],
+  scan: ['Scanning Steam prices', 'pages'],
+  prices: ['Checking prices on GG.deals', 'games'],
+  search: ['Finding games on Steam by title', 'games'],
   stats: ['Loading stats', 'games'],
 };
 
 export function renderSyncProgress(p: SyncProgress, lastSync: SyncRun | null): string {
-  const steps = STEPS.map((key) => {
+  const steps = STEPS.filter((key) => p.tracking || (key !== 'scan' && key !== 'prices')).map((key) => {
     const step = p.steps[key];
     const [label, unit] = STEP_LABELS[key];
     const share = step.state === 'done' ? 1 : step.total ? Math.min(step.done / step.total, 1) : 0;
@@ -301,6 +307,7 @@ function link(m: PageModel, change: Partial<{ good: boolean; hidden: boolean }>,
   const params = new URLSearchParams();
   if (!good) params.set('good', '0');
   if (hidden) params.set('hidden', '1');
+  if (m.search) params.set('q', m.search);
   if (rows) params.set('rows', '1');
   const query = params.toString();
   return `${m.page === 'waitlist' ? '/waitlist' : '/'}${query ? `?${query}` : ''}`;
@@ -311,6 +318,11 @@ function syncLine(run: SyncRun | null): string {
   if (!run.finished_at) return `Syncing since ${ago(run.started_at)}…`;
   if (run.error) return `Last sync failed ${ago(run.finished_at)}: ${esc(run.error)}`;
   return `Synced ${ago(run.finished_at)} from ${run.source === 'itad' ? 'IsThereAnyDeal' : 'CheapShark'} · ${run.deals} deals`;
+}
+
+function emptyText(m: PageModel) {
+  const what = m.page === 'waitlist' ? 'Nothing on the waitlist matches' : `No ${m.goodOnly ? 'good ranked ' : ''}deals match`;
+  return `${what}${m.search ? ` “${esc(m.search)}”` : ''}.`;
 }
 
 export function renderPage(m: PageModel): string {
@@ -351,17 +363,23 @@ export function renderPage(m: PageModel): string {
 </dialog>
 <main>
   <div class="toolbar">
-    ${m.page === 'deals' ? `<a class="toggle${m.goodOnly ? ' on' : ''}" href="${link(m, { good: !m.goodOnly })}" title="${esc(rule)}">
+    <form class="search" role="search" action="${m.page === 'waitlist' ? '/waitlist' : '/'}">
+      <input type="search" name="q" value="${esc(m.search)}" maxlength="100" placeholder="Search by title"
+        aria-label="Search games by title" autocomplete="off">
+      ${m.page === 'deals' && !m.goodOnly ? '<input type="hidden" name="good" value="0">' : ''}
+      ${m.page === 'deals' && m.showHidden ? '<input type="hidden" name="hidden" value="1">' : ''}
+    </form>
+    ${m.page === 'deals' ? `<div class="toggles"><a class="toggle${m.goodOnly ? ' on' : ''}" href="${link(m, { good: !m.goodOnly })}" title="${esc(rule)}">
       Good ranked only</a>
-    <a class="toggle${m.showHidden ? ' on' : ''}" href="${link(m, { hidden: !m.showHidden })}">Show hidden</a>` : ''}
-    <span class="count">${m.total} ${m.total === 1 ? 'game' : 'games'}</span>
+    <a class="toggle${m.showHidden ? ' on' : ''}" href="${link(m, { hidden: !m.showHidden })}">Show hidden</a></div>` : ''}
+    <span class="count" aria-live="polite">${m.total} ${m.total === 1 ? 'game' : 'games'}</span>
   </div>
-  ${
+  <div class="results">${
     m.rows.length
       ? `<ul class="deals">${renderRows(m)}</ul>
          ${m.hasMore ? `<div class="more" data-more="${esc(link(m, {}, true))}">Loading more…</div>` : ''}`
-      : `<p class="empty">${m.page === 'waitlist' ? 'Nothing on the waitlist matches.' : 'No deals match.'}</p>`
-  }
+      : `<p class="empty">${emptyText(m)}</p>`
+  }</div>
 </main>
 <footer>Data from ${[...m.credits, { name: 'Steam', url: 'https://store.steampowered.com' }]
   .map((c) => `<a href="${esc(c.url)}">${esc(c.name)}</a>`)
@@ -401,37 +419,75 @@ function openModal(url, every) {
   if (every) refresh = setInterval(() => load(url), every);
 }
 // The next rows start after the ones shown, so rows removed by hiding or unwaitlisting don't leave a gap.
-const more = document.querySelector('.more');
-const list = document.querySelector('.deals');
+let more, list;
 let loadingMore = false;
+function watchList() {
+  more = document.querySelector('.more');
+  list = document.querySelector('.deals');
+  loadingMore = false;
+  if (nearEnd()) loadMore();
+}
 async function loadMore() {
-  if (loadingMore || !more.isConnected) return;
+  if (loadingMore || !more?.isConnected) return;
   loadingMore = true;
+  const current = more;
   try {
     const res = await fetch(more.dataset.more + '&offset=' + list.children.length);
     if (!res.ok) throw new Error(String(res.status));
+    const html = await res.text();
+    // A search replaced the list meanwhile.
+    if (current !== more) return;
     more.textContent = 'Loading more…';
     const template = document.createElement('template');
-    template.innerHTML = await res.text();
+    template.innerHTML = html;
     const shown = new Set([...list.children].map((li) => li.dataset.id));
     for (const li of [...template.content.children]) if (!shown.has(li.dataset.id)) list.append(li);
     if (res.headers.get('X-Has-More') !== '1') return more.remove();
     loadingMore = false;
     if (nearEnd()) loadMore();
   } catch {
+    if (current !== more) return;
     more.textContent = 'Couldn\\'t load more, retrying…';
     setTimeout(() => {
+      if (current !== more) return;
       loadingMore = false;
       loadMore();
     }, 5000);
   }
 }
-const nearEnd = () => more.isConnected && more.getBoundingClientRect().top < innerHeight + 800;
-if (more) {
-  addEventListener('scroll', () => nearEnd() && loadMore(), { passive: true });
-  addEventListener('resize', () => nearEnd() && loadMore());
-  if (nearEnd()) loadMore();
+const nearEnd = () => more?.isConnected && more.getBoundingClientRect().top < innerHeight + 800;
+addEventListener('scroll', () => nearEnd() && loadMore(), { passive: true });
+addEventListener('resize', () => nearEnd() && loadMore());
+watchList();
+
+const search = document.querySelector('.search');
+let searchTimer = null;
+let searchRequest = null;
+async function runSearch() {
+  clearTimeout(searchTimer);
+  searchRequest?.abort();
+  const request = (searchRequest = new AbortController());
+  const params = new URLSearchParams(new FormData(search));
+  if (!params.get('q').trim()) params.delete('q');
+  const url = location.pathname + (params.size ? '?' + params : '');
+  try {
+    const res = await fetch(url, { signal: request.signal });
+    if (!res.ok) throw new Error(String(res.status));
+    const page = new DOMParser().parseFromString(await res.text(), 'text/html');
+    if (request.signal.aborted) return;
+    for (const part of ['.toggles', '.count', '.results']) {
+      document.querySelector(part)?.replaceChildren(...page.querySelector(part).childNodes);
+    }
+    history.replaceState(null, '', url);
+    watchList();
+  } catch {
+    if (!request.signal.aborted) document.querySelector('.count').textContent = 'Search failed, try again';
+  }
 }
+search.addEventListener('input', () => {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(runSearch, 200);
+});
 modal.addEventListener('close', () => {
   if (modal.open) return;
   clearInterval(refresh);
@@ -462,6 +518,7 @@ const onWaitlist = document.body.dataset.page === 'waitlist';
 document.addEventListener('submit', async (event) => {
   const form = event.target;
   event.preventDefault();
+  if (form === search) return runSearch();
   const res = await fetch(form.action, { method: 'POST', headers: { Accept: 'application/json' } });
   if (!res.ok) return form.submit();
   const action = form.action.split('/').pop();
@@ -501,7 +558,13 @@ header nav a { text-decoration: none; color: var(--muted); }
 header nav a.active { color: var(--text); }
 .sync { color: var(--muted); font-size: 12px; }
 main { max-width: 1100px; margin: 0 auto; padding: 16px 24px 48px; }
-.toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; }
+.toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 12px; }
+.search { flex: 0 1 260px; }
+.search input { width: 100%; padding: 5px 12px; border: 1px solid var(--line); border-radius: 999px;
+  background: var(--panel); color: var(--text); font: inherit; }
+.search input::placeholder { color: var(--muted); }
+.search input:focus-visible { outline: none; border-color: var(--accent); }
+.toggles { display: flex; gap: 8px; }
 .toggle { text-decoration: none; padding: 5px 12px; border: 1px solid var(--line); border-radius: 999px;
   color: var(--muted); }
 .toggle.on { color: var(--bg); background: var(--accent); border-color: var(--accent); }
@@ -586,6 +649,8 @@ footer { max-width: 1100px; margin: 0 auto; padding: 0 24px 32px; color: var(--m
 .empty { color: var(--muted); padding: 32px 0; text-align: center; }
 .more { padding: 24px 0; text-align: center; color: var(--muted); }
 @media (max-width: 760px) {
+  .search { flex-basis: 100%; }
+  .search input { font-size: 16px; }
   .deal { grid-template-columns: 1fr auto; }
   .cover { grid-column: 1 / -1; width: auto; height: auto; aspect-ratio: 460 / 215; max-height: 240px;
     margin: -10px -10px 0; border-radius: 7px 7px 0 0; }

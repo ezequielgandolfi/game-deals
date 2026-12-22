@@ -138,9 +138,11 @@ export function createCheapSharkSource(
       }
     },
 
-    async storePrices(gameId) {
-      if (!gameId.startsWith(PREFIX)) return null;
-      const game = (await live.json<CheapSharkGame>(`${BASE_URL}/games?id=${gameId.slice(PREFIX.length)}`))?.body;
+    async storePrices(gameId, appid) {
+      let id = gameId.startsWith(PREFIX) ? gameId.slice(PREFIX.length) : null;
+      if (!id && appid) id = (await live.json<{ gameID: string }[]>(`${BASE_URL}/games?steamAppID=${appid}`))?.body[0]?.gameID ?? null;
+      if (!id) return null;
+      const game = (await live.json<CheapSharkGame>(`${BASE_URL}/games?id=${id}`))?.body;
       if (!game?.deals) return null;
       const names = await storeNames();
       return game.deals

@@ -69,6 +69,7 @@ export interface DealSource {
   // onPage reports each page fetched, and how many there are when the source says.
   fetchDeals(hours: number, onPage?: (page: number, pages: number | null) => void): Promise<Deal[]>;
   loadStats(games: StatsRequest[]): AsyncIterable<GameStats>;
-  // Every store's current price for a game, cheapest first; null when the source can't tell.
-  storePrices?(gameId: string): Promise<StorePrice[] | null>;
+  // Every store's current price for a game, cheapest first; null when the source can't tell. Games from elsewhere are
+  // found by their Steam app.
+  storePrices?(gameId: string, appid: number | null): Promise<StorePrice[] | null>;
 }

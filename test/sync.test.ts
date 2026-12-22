@@ -61,7 +61,7 @@ function fakeSteam(kinds: Record<string, Partial<SteamInfo>> = {}, checked: stri
     async *identify(games) {
       for (const g of games) {
         checked.push(g.gameId);
-        yield { gameId: g.gameId, appid: g.appid, kind: 'game', baseAppid: null, baseTitle: null, header: 'header.jpg', ...kinds[g.gameId] };
+        yield { gameId: g.gameId, appid: g.appid, kind: 'game', baseAppid: null, baseTitle: null, header: 'header.jpg', sameTitle: true, ...kinds[g.gameId] };
       }
     },
   };
@@ -353,12 +353,13 @@ test('Steam marks DLCs with their base game, finding the app by exact title when
         baseAppid: null,
         baseTitle: null,
         header: 'https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/760060/abc/header.jpg?t=1',
+        sameTitle: true,
       },
-      { gameId: 'cs:2', appid: 1088000, kind: 'dlc', baseAppid: 760060, baseTitle: 'Mutant Year Zero: Road to Eden', header: null },
-      { gameId: 'cs:3', appid: 2008610, kind: 'dlc', baseAppid: 1284210, baseTitle: 'Guild Wars 2', header: null },
-      { gameId: 'cs:4', appid: null, kind: null, baseAppid: null, baseTitle: null, header: null },
-      { gameId: 'cs:5', appid: 1898, kind: null, baseAppid: null, baseTitle: null, header: null },
-      { gameId: 'cs:6', appid: 2311920, kind: 'dlc', baseAppid: 1158310, baseTitle: 'Crusader Kings III', header: null },
+      { gameId: 'cs:2', appid: 1088000, kind: 'dlc', baseAppid: 760060, baseTitle: 'Mutant Year Zero: Road to Eden', header: null, sameTitle: true },
+      { gameId: 'cs:3', appid: 2008610, kind: 'dlc', baseAppid: 1284210, baseTitle: 'Guild Wars 2', header: null, sameTitle: true },
+      { gameId: 'cs:4', appid: null, kind: null, baseAppid: null, baseTitle: null, header: null, sameTitle: false },
+      { gameId: 'cs:5', appid: 1898, kind: null, baseAppid: null, baseTitle: null, header: null, sameTitle: false },
+      { gameId: 'cs:6', appid: 2311920, kind: 'dlc', baseAppid: 1158310, baseTitle: 'Crusader Kings III', header: null, sameTitle: true },
     ],
   );
 });
@@ -366,13 +367,14 @@ test('Steam marks DLCs with their base game, finding the app by exact title when
 test('a sync reports each step and how far it got', async () => {
   const store = new Store(':memory:');
   const reviews = { steamScore: 92, steamReviews: 50_000, metacritic: 88 };
-  const deals = [deal('cs:1', 'One', '2026-12-21T10:00:00.000Z', reviews), deal('cs:2', 'Two', '2026-12-21T10:00:00.000Z', reviews)];
+  const deals = [deal('cs:1', 'One', '2026-12-21T10:00:00.000Z', reviews), deal('cs:2', 'Two', '2026-12-21T10:00:00.000Z', reviews, 2)];
   await syncOnce(config, store, fakeSource(deals).source, fakeSteam({}, []), { rescanDays: 3 });
 
   const progress = syncProgress.snapshot();
   assert.equal(progress.running, false);
   assert.equal(progress.rescanDays, 3);
-  assert.deepEqual(progress.steps.steam, { state: 'done', done: 2, total: 2 });
+  assert.deepEqual(progress.steps.steam, { state: 'done', done: 1, total: 1 });
+  assert.deepEqual(progress.steps.search, { state: 'done', done: 1, total: 1 });
   assert.deepEqual(progress.steps.stats, { state: 'done', done: 2, total: 2 });
 });
 
@@ -412,14 +414,14 @@ test('CheapShark store prices list every store, cheapest first, through its redi
   );
   const source = createCheapSharkSource(config.cheapshark, { cheapshark: live, players: null, live });
 
-  const prices = await source.storePrices!('cs:612');
+  const prices = await source.storePrices!('cs:612', null);
 
   assert.ok(urls.some((u) => u.endsWith('/games?id=612')));
   assert.deepEqual(prices, [
     { shopName: 'GOG', price: 7.49, regular: 19.99, currency: 'USD', cut: 63, url: 'https://www.cheapshark.com/redirect?dealID=b%3D' },
     { shopName: 'Steam', price: 9.99, regular: 19.99, currency: 'USD', cut: 50, url: 'https://www.cheapshark.com/redirect?dealID=a%3D' },
   ]);
-  assert.equal(await source.storePrices!('itad:abc'), null);
+  assert.equal(await source.storePrices!('itad:abc', null), null);
 });
 
 test('a deal linked to a namesake moves to the app its thumbnail and reviews point to, and stays there', async () => {
@@ -450,4 +452,21 @@ test('a deal linked to a namesake moves to the app its thumbnail and reviews poi
 
   for (const d of deals) store.saveDeal(d);
   assert.deepEqual(appids(), [3527290, 94200]);
+});
+
+test('searching by title ignores case, accents, punctuation and word order, and keeps the other filters', () => {
+  const store = new Store(':memory:');
+  const titles = ["Marvel's Spider-Man Remastered", 'Pokémon Quest', '100% Orange Juice', '東方 Project'];
+  titles.forEach((title, i) => store.saveDeal(deal(`cs:${i + 1}`, title, '2026-12-21T10:00:00.000Z', undefined)));
+
+  assert.deepEqual(list(store, { search: 'man SPIDER' }), [titles[0]]);
+  assert.deepEqual(list(store, { search: 'spiderman' }), [titles[0]]);
+  assert.deepEqual(list(store, { search: 'pokemon' }), [titles[1]]);
+  assert.deepEqual(list(store, { search: '%' }), [titles[2]]);
+  assert.deepEqual(list(store, { search: '東方' }), [titles[3]]);
+  assert.deepEqual(list(store, { search: 'spider quest' }), []);
+
+  store.setFlag('cs:1', 'hidden', true);
+  assert.deepEqual(list(store, { search: 'spider' }), []);
+  assert.deepEqual(list(store, { search: 'spider', showHidden: true }), [titles[0]]);
 });

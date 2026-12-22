@@ -5,7 +5,7 @@
 #   sudo ./deploy/install.sh --port 4300 --host 0.0.0.0 --api-key <ITAD key>
 #   sudo ./deploy/install.sh --rescan 7
 #
-# Running it again deploys the checkout over the current install, keeping the database, config and API key. On an
+# Running it again deploys the checkout over the current install, keeping the database, config and API keys. On an
 # update it asks whether to rescan recent deals, so games already stored get what the new version collects.
 # The default port (4300) stays clear of zflow, which uses 4000 and 4100 on the same machine.
 set -euo pipefail
@@ -21,6 +21,7 @@ SOURCE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORT=""
 HOST=""
 API_KEY=""
+GG_KEY=""
 RESCAN=""
 UNINSTALL=false
 PURGE=false
@@ -30,6 +31,7 @@ usage() {
 Usage: sudo deploy/install.sh [options]
 
   --api-key <key>   IsThereAnyDeal API key, only needed with "source": "itad" (replaces the stored one)
+  --ggdeals-key <key>  GG.deals API key, turns on its prices (replaces the stored one)
   --port <port>     Port the pages are served on (default 4300; only used on the first install)
   --host <address>  Address to listen on (default 0.0.0.0; only used on the first install)
   --rescan <days>   After deploying, rescan the deals of the last <days> days and refresh their games' stats
@@ -48,6 +50,7 @@ die() {
 while [ $# -gt 0 ]; do
   case "$1" in
     --api-key) API_KEY="${2:-}" && shift ;;
+    --ggdeals-key) GG_KEY="${2:-}" && shift ;;
     --port) PORT="${2:-}" && shift ;;
     --host) HOST="${2:-}" && shift ;;
     --rescan) RESCAN="${2:-}" && shift ;;
@@ -168,9 +171,14 @@ PORT=$port
 GAME_DEALS_CONFIG=$ETC/config.json
 DB_PATH=$DATA/game-deals.db
 ITAD_API_KEY=$API_KEY
+GGDEALS_API_KEY=$GG_KEY
 EOF
 elif [ -n "$API_KEY" ]; then
   sed -i "s|^ITAD_API_KEY=.*|ITAD_API_KEY=$API_KEY|" "$ENV_FILE"
+fi
+if ! $first_install && [ -n "$GG_KEY" ]; then
+  sed -i "/^GGDEALS_API_KEY=/d" "$ENV_FILE"
+  echo "GGDEALS_API_KEY=$GG_KEY" >>"$ENV_FILE"
 fi
 chown root:game-deals "$ENV_FILE"
 chmod 640 "$ENV_FILE"

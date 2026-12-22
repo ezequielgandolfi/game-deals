@@ -7,7 +7,7 @@ const ASSETS_URL = 'https://shared.fastly.steamstatic.com/store_item_assets/';
 const GAMES_PER_CALL = 50;
 
 // Steam's EStoreAppType values; anything not listed is stored as 'other'.
-const KINDS: Record<number, string> = { 0: 'game', 1: 'demo', 2: 'mod', 4: 'dlc', 6: 'software', 11: 'soundtrack', 13: 'tool' };
+export const KINDS: Record<number, string> = { 0: 'game', 1: 'demo', 2: 'mod', 4: 'dlc', 6: 'software', 11: 'soundtrack', 13: 'tool' };
 
 export interface SteamRequest {
   gameId: string;
@@ -27,19 +27,21 @@ export interface SteamInfo {
   baseTitle: string | null;
   // Landscape store image.
   header: string | null;
+  // False when the deal is for something else sold under the app, e.g. a deluxe edition.
+  sameTitle: boolean;
 }
 
 export interface SteamLookup {
   identify(games: SteamRequest[]): AsyncIterable<SteamInfo>;
 }
 
-interface StoreItem {
+export interface StoreItem {
   id: number;
   success: number;
   name?: string;
   type?: number;
   related_items?: { parent_appid?: number };
-  assets?: { asset_url_format?: string; header?: string };
+  assets?: { asset_url_format?: string; header?: string; small_capsule?: string };
   reviews?: { summary_filtered?: { review_count?: number } };
 }
 
@@ -58,9 +60,10 @@ function closestAppid(game: SteamRequest & { appid: number }, found: Map<number,
   return linked != null && pictured != null && pictured < linked ? imageAppid : appid;
 }
 
-function headerUrl(item: StoreItem | undefined) {
-  const { asset_url_format: format, header } = item?.assets ?? {};
-  return format && header ? ASSETS_URL + format.replace('${FILENAME}', header) : null;
+export function storeAsset(item: StoreItem | undefined, name: 'header' | 'small_capsule') {
+  const format = item?.assets?.asset_url_format;
+  const file = item?.assets?.[name];
+  return format && file ? ASSETS_URL + format.replace('${FILENAME}', file) : null;
 }
 
 export const normalizeTitle = (title: string) =>
@@ -72,6 +75,18 @@ export const normalizeTitle = (title: string) =>
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
+
+// Stores drop apostrophes and hyphens ("Sorry Were Closed"), so spacing doesn't count.
+const sameTitle = (a: string, b: string) =>
+  normalizeTitle(a).replaceAll(' ', '') === normalizeTitle(b).replaceAll(' ', '');
+
+export function titleMatches(title: string, search: string) {
+  const words = normalizeTitle(search).split(' ').filter(Boolean);
+  // Normalizing leaves nothing of titles in other alphabets.
+  if (!words.length) return title.toLowerCase().includes(search.trim().toLowerCase());
+  const compact = normalizeTitle(title).replaceAll(' ', '');
+  return words.every((word) => compact.includes(word));
+}
 
 export function createSteamLookup(config: { requestsPerMinute: number }, http?: PacedFetch): SteamLookup {
   const steam = http ?? pacedFetch('steam', config.requestsPerMinute);
@@ -118,7 +133,8 @@ export function createSteamLookup(config: { requestsPerMinute: number }, http?: 
           kind: known ? (KINDS[item.type!] ?? 'other') : null,
           baseAppid,
           baseTitle: baseAppid ? ((found.get(baseAppid) ?? parentItems.get(baseAppid))?.name ?? null) : null,
-          header: headerUrl(item),
+          header: storeAsset(item, 'header'),
+          sameTitle: known && sameTitle(game.title, item.name ?? ''),
         };
       }
     }
@@ -133,7 +149,7 @@ export function createSteamLookup(config: { requestsPerMinute: number }, http?: 
       for (const game of games.filter((g) => g.appid == null)) {
         const appid = await search(game.title);
         if (appid) resolved.push({ ...game, appid });
-        else yield { gameId: game.gameId, appid: null, kind: null, baseAppid: null, baseTitle: null, header: null };
+        else yield { gameId: game.gameId, appid: null, kind: null, baseAppid: null, baseTitle: null, header: null, sameTitle: false };
         if (resolved.length === GAMES_PER_CALL) yield* describe(resolved.splice(0));
       }
       yield* describe(resolved);
