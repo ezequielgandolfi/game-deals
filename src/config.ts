@@ -13,7 +13,7 @@ export interface Ranking {
 export interface Config {
   source: 'cheapshark' | 'itad';
   server: { host: string; port: number };
-  display: { currency: string };
+  display: { currency: string; goodDealDiscount: number };
   sync: { intervalMinutes: number; initialLookbackDays: number; statsMaxAgeDays: number };
   cheapshark: {
     userAgent: string;
@@ -41,7 +41,7 @@ export interface Config {
 export const defaults: Config = {
   source: 'cheapshark',
   server: { host: '0.0.0.0', port: 4300 },
-  display: { currency: 'CAD' },
+  display: { currency: 'CAD', goodDealDiscount: 25 },
   sync: { intervalMinutes: 60, initialLookbackDays: 7, statsMaxAgeDays: 7 },
   cheapshark: { userAgent: 'game-deals/0.1', steamworksOnly: true, storeIds: [], players: 'steamcharts', requestsPerMinute: 20 },
   steam: { requestsPerMinute: 40 },

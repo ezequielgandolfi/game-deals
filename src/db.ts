@@ -31,6 +31,20 @@ export const TRACKED = 'steam:';
 const IS_TRACKED = `g.id LIKE '${TRACKED}%'`;
 const REPLACED = `(NOT ${IS_TRACKED} AND g.same_title = 1
   AND EXISTS (SELECT 1 FROM deals t WHERE t.game_id = '${TRACKED}' || g.appid))`;
+const PRICE_COLUMNS = 'game_id, shop_name, price, regular, currency, cut, voucher, flag, found_at, expiry, url, listed_at';
+// Each game's latest price. Tracked games GG.deals hasn't priced yet, and no source has either, get their Steam price.
+const LATEST_PRICES = `(
+  SELECT ${PRICE_COLUMNS} FROM (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY game_id ORDER BY found_at DESC) AS n FROM deals
+  ) WHERE n = 1
+  UNION ALL
+  SELECT g.id, 'Steam', g.steam_price, COALESCE(g.steam_regular, g.steam_price), ?,
+    CASE WHEN g.steam_regular > 0 THEN CAST(ROUND((1 - g.steam_price / g.steam_regular) * 100) AS INTEGER) ELSE 0 END,
+    NULL, NULL, g.first_seen_at, g.steam_expiry, 'https://store.steampowered.com/app/' || g.appid || '/', NULL
+  FROM games g
+  WHERE ${IS_TRACKED} AND g.steam_price IS NOT NULL AND NOT EXISTS (SELECT 1 FROM deals t WHERE t.game_id = g.id)
+    AND g.appid NOT IN (SELECT appid FROM games WHERE same_title = 1 AND appid IS NOT NULL AND id NOT LIKE '${TRACKED}%')
+)`;
 // Shop ids for the prices tracked here, clear of the ones the sources use.
 const STEAM_SHOP = -1;
 const GG_SHOP = -2;
@@ -161,6 +175,10 @@ export interface ListOptions {
   goodOnly: boolean;
   showHidden: boolean;
   waitlistOnly: boolean;
+  // Also games without a new deal.
+  allGames?: boolean;
+  // In percent of the regular price.
+  minDiscount?: number;
   search?: string;
   limit: number;
   offset: number;
@@ -331,10 +349,8 @@ export class Store {
   // A game with its latest deal, and the lowest prices this service recorded over recent windows.
   gameDetails(id: string, now = new Date()) {
     const row = this.db
-      .prepare(
-        `SELECT g.*, d.* FROM games g JOIN deals d ON d.game_id = g.id WHERE g.id = ? ORDER BY d.found_at DESC LIMIT 1`,
-      )
-      .get(id) as DealRow | undefined;
+      .prepare(`SELECT g.*, d.* FROM games g JOIN ${LATEST_PRICES} d ON d.game_id = g.id WHERE g.id = ?`)
+      .get(this.trackedCurrency, id) as DealRow | undefined;
     if (!row) return null;
     const low = this.db.prepare(
       `SELECT price, currency, shop_name, found_at FROM deals WHERE game_id = ? AND currency = ? AND found_at >= ?
@@ -347,9 +363,9 @@ export class Store {
       ]),
     ) as Record<30 | 90 | 365, RecordedLow | null>;
     const { since } = this.db.prepare('SELECT MIN(found_at) AS since FROM deals WHERE game_id = ?').get(id) as {
-      since: string;
+      since: string | null;
     };
-    return { row, lows, trackedSince: since };
+    return { row, lows, trackedSince: since ?? row.found_at };
   }
 
   // Games never loaded, plus games in this sync's deals whose stats are stale (all of them when `refresh` is set).
@@ -424,10 +440,15 @@ export class Store {
 
   listDeals(o: ListOptions): { rows: DealRow[]; total: number } {
     const where: string[] = [];
-    const params: (string | number)[] = [];
+    const params: (string | number)[] = [this.trackedCurrency];
     where.push(this.tracking ? `NOT ${REPLACED}` : `NOT ${IS_TRACKED}`);
     if (!o.showHidden) where.push('g.hidden_at IS NULL');
-    where.push(o.waitlistOnly ? 'g.waitlisted_at IS NOT NULL' : 'd.listed_at IS NOT NULL');
+    if (o.waitlistOnly) where.push('g.waitlisted_at IS NOT NULL');
+    else if (!o.allGames) where.push('d.listed_at IS NOT NULL');
+    if (o.minDiscount) {
+      where.push('d.cut >= ?');
+      params.push(o.minDiscount);
+    }
     if (o.goodOnly) {
       const ranking = rankingClause(o.ranking);
       where.push(ranking.sql);
@@ -439,13 +460,12 @@ export class Store {
     }
     const from = `
       FROM games g
-      JOIN (
-        SELECT *, ROW_NUMBER() OVER (PARTITION BY game_id ORDER BY found_at DESC) AS n FROM deals
-      ) d ON d.game_id = g.id AND d.n = 1
+      JOIN ${LATEST_PRICES} d ON d.game_id = g.id
       ${where.length ? `WHERE ${where.join(' AND ')}` : ''}`;
+    const order = o.waitlistOnly ? 'COALESCE(d.listed_at, d.found_at) DESC' : 'd.listed_at DESC, g.steam_reviews DESC';
     const total = (this.db.prepare(`SELECT COUNT(*) AS total ${from}`).get(...params) as { total: number }).total;
     const rows = this.db
-      .prepare(`SELECT g.*, d.* ${from} ORDER BY COALESCE(d.listed_at, d.found_at) DESC, g.id LIMIT ? OFFSET ?`)
+      .prepare(`SELECT g.*, d.* ${from} ORDER BY ${order}, g.id LIMIT ? OFFSET ?`)
       .all(...params, o.limit, o.offset) as unknown as DealRow[];
     return { rows, total };
   }

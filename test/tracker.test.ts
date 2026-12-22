@@ -237,6 +237,39 @@ test('the queue takes the waitlist, then probable changes, then the longest unch
   assert.ok(!store.priceQueue(100, config.ranking).includes(20));
 });
 
+test('games without a new deal can be listed, searched and waitlisted, at their Steam price until GG.deals has one', async () => {
+  const s = service();
+  s.world.steam = [app(1, 40), app(2, 30, { steamReviews: 9_000 }), app(3, 40), app(4, 40)];
+  s.world.gg = { 1: 36, 3: 36 };
+  await s.round();
+  s.world.gg[3] = 10;
+  await s.round();
+  // Scanned but not checked yet; 6 already shows up through CheapShark.
+  s.store.saveSteamApps([app(5, 20, { steamReviews: 20_000 }), app(6, 20)], () => true);
+  s.store.saveDeal(csDeal(6, 8, recently()));
+  s.store.db.prepare("UPDATE games SET same_title = 1 WHERE appid = 6 AND id LIKE 'cs:%'").run();
+
+  const all = (search = '', minDiscount = 0) =>
+    s.store.listDeals({
+      ranking: s.config.ranking, goodOnly: true, showHidden: false, waitlistOnly: false, allGames: true, search, minDiscount, limit: 50, offset: 0,
+    }).rows;
+  assert.deepEqual(s.titles().sort(), ['Game 3', 'Game 6']);
+  assert.deepEqual(all().slice(2).map((r) => [r.title, r.price, r.cut, r.currency, r.shop_name, r.listed_at]), [
+    ['Game 5', 20, 50, 'CAD', 'Steam', null],
+    ['Game 2', 30, 25, 'CAD', 'Steam', null],
+    ['Game 1', 36, 10, 'CAD', 'GG.deals', null],
+    ['Game 4', 40, 0, 'CAD', 'Steam', null],
+  ]);
+  assert.equal(all().length, 6);
+  assert.deepEqual(all('', 25).slice(2).map((r) => r.title), ['Game 5', 'Game 2']);
+
+  const [found] = all('game 5');
+  assert.equal(s.store.gameDetails(found!.id)!.row.price, 20);
+  s.store.setFlag(found!.id, 'waitlisted', true);
+  assert.deepEqual(s.list(true).map((r) => r.title), ['Game 5']);
+  assert.equal(s.store.priceQueue(1, s.config.ranking)[0], 5);
+});
+
 test('a failing Steam scan does not stop the price checks', async () => {
   const s = service();
   s.world.steam = [app(1, 40)];

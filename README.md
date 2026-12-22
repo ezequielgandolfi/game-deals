@@ -3,7 +3,9 @@
 Pulls new PC deals every hour, stores them in SQLite with each game's Steam score, review count, Metascore, peak
 players and historical low, and serves two pages:
 
-- **New deals** (`/`): newest first, with toggles for *Good ranked only* (the `ranking` thresholds) and *Show hidden*
+- **New deals** (`/`): newest first, with toggles for *Good ranked only* (the `ranking` thresholds), *Good deals* (at
+  least `display.goodDealDiscount` percent off) and *Show hidden*.
+  With GG.deals prices on, *Include not on sale* adds the tracked games without a new deal, to find one and wait for it
 - **Waitlist** (`/waitlist`): the games you flagged
 
 Both can be searched by title. The search applies on top of the toggles.
@@ -77,6 +79,7 @@ CheapShark asks for a User-Agent that identifies the app. If it answers 403, add
 |---|---|---|
 | `source` | `cheapshark` | `cheapshark` or `itad` |
 | `display.currency` | `CAD` | Prices in another currency are converted to this one |
+| `display.goodDealDiscount` | `25` | Lowest discount, in percent of the regular price, that *Good deals* shows |
 | `sync.intervalMinutes` | `60` | Time between syncs |
 | `sync.initialLookbackDays` | `7` | How far back the first sync goes |
 | `sync.statsMaxAgeDays` | `7` | Stats of a game with a new deal are refreshed when older than this |

@@ -11,6 +11,10 @@ export interface PageModel {
   hasMore: boolean;
   goodOnly: boolean;
   showHidden: boolean;
+  allGames: boolean;
+  goodDeals: boolean;
+  goodDealDiscount: number;
+  tracking: boolean;
   search: string;
   ranking: Ranking;
   lastSync: SyncRun | null;
@@ -97,7 +101,8 @@ function meta(r: DealRow) {
 }
 
 function stats(r: DealRow, m: { ranking: Ranking; peakLabel: string }) {
-  const pending = r.stats_updated_at == null;
+  // Peak players are only loaded for games with a new deal.
+  const pending = r.stats_updated_at == null && r.listed_at != null;
   return `
       <span class="stat ${scoreClass(r.steam_score, m.ranking.minSteamScore)}" title="Steam score">
         Steam ${r.steam_score ?? '–'}%</span>
@@ -151,7 +156,7 @@ function row(r: DealRow, m: PageModel): string {
       ${r.cut > 0 ? price(m.convert, r.regular, r.currency, 'was') : ''}
       <span class="shop">${esc(r.shop_name)}${r.voucher ? ` · code <code>${esc(r.voucher)}</code>` : ''}</span>
       ${low}
-      <span class="when">found ${ago(r.listed_at ?? r.found_at)}${r.expiry ? ` · ${until(r.expiry)}` : ''}</span>
+      <span class="when">${[r.listed_at && `found ${ago(r.listed_at)}`, r.expiry && until(r.expiry)].filter(Boolean).join(' · ')}</span>
     </div>
     <div class="actions">
       <form method="post" action="/games/${esc(r.id)}/${r.waitlisted_at ? 'unwaitlist' : 'waitlist'}">
@@ -301,12 +306,18 @@ export function renderLogs(lines: { at: string; level: string; text: string }[])
 
 export const renderRows = (m: PageModel) => m.rows.map((r) => row(r, m)).join('');
 
-function link(m: PageModel, change: Partial<{ good: boolean; hidden: boolean }>, rows = false) {
+function link(
+  m: PageModel,
+  change: Partial<{ good: boolean; hidden: boolean; all: boolean; discount: boolean }>,
+  rows = false,
+) {
   const good = change.good ?? m.goodOnly;
   const hidden = change.hidden ?? m.showHidden;
   const params = new URLSearchParams();
   if (!good) params.set('good', '0');
+  if (change.discount ?? m.goodDeals) params.set('discount', '1');
   if (hidden) params.set('hidden', '1');
+  if (change.all ?? m.allGames) params.set('all', '1');
   if (m.search) params.set('q', m.search);
   if (rows) params.set('rows', '1');
   const query = params.toString();
@@ -321,7 +332,9 @@ function syncLine(run: SyncRun | null): string {
 }
 
 function emptyText(m: PageModel) {
-  const what = m.page === 'waitlist' ? 'Nothing on the waitlist matches' : `No ${m.goodOnly ? 'good ranked ' : ''}deals match`;
+  const kind = `${m.goodOnly ? 'good ranked ' : ''}${m.allGames ? 'games' : 'deals'}`;
+  const discount = m.goodDeals ? ` at ${m.goodDealDiscount}%+ off` : '';
+  const what = m.page === 'waitlist' ? 'Nothing on the waitlist matches' : `No ${kind}${discount} match`;
   return `${what}${m.search ? ` “${esc(m.search)}”` : ''}.`;
 }
 
@@ -367,10 +380,20 @@ export function renderPage(m: PageModel): string {
       <input type="search" name="q" value="${esc(m.search)}" maxlength="100" placeholder="Search by title"
         aria-label="Search games by title" autocomplete="off">
       ${m.page === 'deals' && !m.goodOnly ? '<input type="hidden" name="good" value="0">' : ''}
+      ${m.goodDeals ? '<input type="hidden" name="discount" value="1">' : ''}
+      ${m.allGames ? '<input type="hidden" name="all" value="1">' : ''}
       ${m.page === 'deals' && m.showHidden ? '<input type="hidden" name="hidden" value="1">' : ''}
     </form>
     ${m.page === 'deals' ? `<div class="toggles"><a class="toggle${m.goodOnly ? ' on' : ''}" href="${link(m, { good: !m.goodOnly })}" title="${esc(rule)}">
       Good ranked only</a>
+    <a class="toggle${m.goodDeals ? ' on' : ''}" href="${link(m, { discount: !m.goodDeals })}"
+      title="At least ${esc(m.goodDealDiscount)}% off the regular price">Good deals</a>
+    ${
+      m.tracking
+        ? `<a class="toggle${m.allGames ? ' on' : ''}" href="${link(m, { all: !m.allGames })}"
+      title="Also the tracked games without a new deal, to find them and add them to the waitlist">Include not on sale</a>`
+        : ''
+    }
     <a class="toggle${m.showHidden ? ' on' : ''}" href="${link(m, { hidden: !m.showHidden })}">Show hidden</a></div>` : ''}
     <span class="count" aria-live="polite">${m.total} ${m.total === 1 ? 'game' : 'games'}</span>
   </div>
@@ -564,7 +587,7 @@ main { max-width: 1100px; margin: 0 auto; padding: 16px 24px 48px; }
   background: var(--panel); color: var(--text); font: inherit; }
 .search input::placeholder { color: var(--muted); }
 .search input:focus-visible { outline: none; border-color: var(--accent); }
-.toggles { display: flex; gap: 8px; }
+.toggles { display: flex; flex-wrap: wrap; gap: 8px; }
 .toggle { text-decoration: none; padding: 5px 12px; border: 1px solid var(--line); border-radius: 999px;
   color: var(--muted); }
 .toggle.on { color: var(--bg); background: var(--accent); border-color: var(--accent); }

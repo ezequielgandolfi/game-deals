@@ -41,12 +41,16 @@ export function createApp(config: Config, store: Store, source: DealSource) {
         const offset = Math.max(Math.floor(Number(url.searchParams.get('offset'))) || 0, 0);
         const goodOnly = !waitlist && url.searchParams.get('good') !== '0';
         const showHidden = waitlist || url.searchParams.get('hidden') === '1';
+        const allGames = !waitlist && store.tracking && url.searchParams.get('all') === '1';
+        const goodDeals = !waitlist && url.searchParams.get('discount') === '1';
         const search = (url.searchParams.get('q') ?? '').trim().slice(0, 100);
         const { rows, total } = store.listDeals({
           ranking: config.ranking,
           goodOnly,
           showHidden,
           waitlistOnly: waitlist,
+          allGames,
+          minDiscount: goodDeals ? config.display.goodDealDiscount : 0,
           search,
           limit: PAGE_SIZE,
           offset,
@@ -58,6 +62,10 @@ export function createApp(config: Config, store: Store, source: DealSource) {
           hasMore: offset + rows.length < total,
           goodOnly,
           showHidden,
+          allGames,
+          goodDeals,
+          goodDealDiscount: config.display.goodDealDiscount,
+          tracking: store.tracking,
           search,
           ranking: config.ranking,
           lastSync: store.lastSync(),

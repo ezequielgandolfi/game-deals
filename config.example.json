@@ -1,7 +1,7 @@
 {
   "source": "cheapshark",
   "server": { "host": "0.0.0.0", "port": 4300 },
-  "display": { "currency": "CAD" },
+  "display": { "currency": "CAD", "goodDealDiscount": 25 },
   "sync": { "intervalMinutes": 60, "initialLookbackDays": 7, "statsMaxAgeDays": 7 },
   "cheapshark": {
     "userAgent": "game-deals/0.1",
